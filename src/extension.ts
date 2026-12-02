@@ -1,0 +1,705 @@
+import { basename, join } from 'node:path';
+import * as vscode from 'vscode';
+import { GenerateHandoffPromptUseCase } from './application/GenerateHandoffPromptUseCase';
+import { KeepaliveCoordinator } from './application/KeepaliveCoordinator';
+import { ManageAgyDartMcpUseCase } from './application/ManageAgyDartMcpUseCase';
+import {
+  MonitorActiveSessionUseCase,
+  type SessionMonitorState,
+} from './application/MonitorActiveSessionUseCase';
+import type { ExternalFixedPromptStats } from './domain/models/ContextComposition';
+import type { ParsedSessionEvent, SessionSummary } from './domain/models/SessionSnapshot';
+import type { AgyDartStatusSnapshot, ToolSavingsSummary } from './domain/ports/McpConfigPort';
+import { KeepalivePolicy } from './domain/services/KeepalivePolicy';
+import { SessionId } from './domain/value-objects/SessionId';
+import { AcpKeepaliveTransport } from './infrastructure/keepalive/AcpKeepaliveTransport';
+import { AlertClipboardFallbackTransport } from './infrastructure/keepalive/AlertClipboardFallbackTransport';
+import { IdeCommandKeepaliveTransport } from './infrastructure/keepalive/IdeCommandKeepaliveTransport';
+import { KiroSessionLocator } from './infrastructure/kiro/KiroSessionLocator';
+import { KiroSessionWatcher } from './infrastructure/kiro/KiroSessionWatcher';
+import { ProjectFixedPromptCollector } from './infrastructure/kiro/ProjectFixedPromptCollector';
+import { KiroMcpConfigAdapter } from './infrastructure/mcp/KiroMcpConfigAdapter';
+import { ToolSavingsAggregator } from './infrastructure/mcp/ToolSavingsAggregator';
+import { VsCodeCalibrationStore } from './infrastructure/storage/VsCodeCalibrationStore';
+import { KiroContextViewProvider } from './infrastructure/vscode/KiroContextViewProvider';
+import { StatusBarController } from './infrastructure/vscode/StatusBarController';
+import { VsCodeClipboardAdapter } from './infrastructure/vscode/VsCodeClipboardAdapter';
+import type { SidebarViewModel, WebviewToHostMessage } from './infrastructure/vscode/WebviewProtocol';
+
+interface ExtensionSettings {
+  readonly kiroHome: string;
+  readonly agyDartPath: string;
+  readonly coldHandoffMaxChars: number;
+  readonly keepaliveLeadSec: number;
+  readonly keepaliveMaxCount: number;
+  readonly explicitTtlSec: number;
+  readonly keepalivePromptText: string;
+}
+
+function readSettings(): ExtensionSettings {
+  const cfg = vscode.workspace.getConfiguration('kiroContext');
+  return {
+    kiroHome: cfg.get<string>('kiroHome', '').trim(),
+    agyDartPath: cfg
+      .get<string>('agyDartPath', 'C:\\Users\\admin\\.gemini\\config\\plugins\\agy-dart')
+      .trim(),
+    coldHandoffMaxChars: cfg.get<number>('coldHandoffMaxChars', 2500),
+    keepaliveLeadSec: cfg.get<number>('keepaliveLeadSec', 40),
+    keepaliveMaxCount: cfg.get<number>('keepaliveMaxCount', 3),
+    explicitTtlSec: cfg.get<number>('explicitTtlSec', 0),
+    keepalivePromptText: cfg.get<string>(
+      'keepalivePromptText',
+      '仅回复 OK 以保持上下文缓存热度，请勿调用任何工具或修改任何内容。',
+    ),
+  };
+}
+
+function getWorkspacePaths(): string[] {
+  return (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
+}
+
+class KiroContextController implements vscode.Disposable {
+  private settings: ExtensionSettings;
+  private locator: KiroSessionLocator;
+  private fixedPromptCollector: ProjectFixedPromptCollector;
+  private mcpUseCase: ManageAgyDartMcpUseCase;
+  private keepaliveCoordinator: KeepaliveCoordinator;
+  private readonly keepalivePolicy: KeepalivePolicy;
+  private readonly alertTransport: AlertClipboardFallbackTransport;
+  private readonly toolSavingsAggregator: ToolSavingsAggregator;
+  private readonly watcher: KiroSessionWatcher;
+  private readonly monitorUseCase: MonitorActiveSessionUseCase;
+  private readonly handoffUseCase: GenerateHandoffPromptUseCase;
+  private readonly clipboard: VsCodeClipboardAdapter;
+  private readonly statusBar: StatusBarController;
+  public readonly viewProvider: KiroContextViewProvider;
+
+  private sessions: SessionSummary[] = [];
+  private selectionMode: 'auto' | 'manual' = 'auto';
+  private selectedSessionId: string | null = null;
+  private activeSession: SessionSummary | null = null;
+  private accumulatedEvents: ParsedSessionEvent[] = [];
+  private snapshotModifiedFiles: string[] = [];
+  private externalFixedPrompts: ExternalFixedPromptStats | undefined;
+  private toolSavings: ToolSavingsSummary | undefined;
+  private lastTurnCount = 0;
+  private latestState: SessionMonitorState | null = null;
+  private mcpStatus: AgyDartStatusSnapshot;
+
+  private tickTimer: NodeJS.Timeout | null = null;
+  private discoveryTimer: NodeJS.Timeout | null = null;
+
+  constructor(private readonly context: vscode.ExtensionContext) {
+    this.settings = readSettings();
+    this.locator = new KiroSessionLocator(this.settings.kiroHome || undefined);
+    this.fixedPromptCollector = new ProjectFixedPromptCollector(this.settings.kiroHome || undefined);
+    this.mcpUseCase = this.createMcpUseCase();
+    this.toolSavingsAggregator = new ToolSavingsAggregator();
+    this.watcher = new KiroSessionWatcher();
+    const calibrationStore = new VsCodeCalibrationStore(context.globalState);
+    this.monitorUseCase = new MonitorActiveSessionUseCase(calibrationStore);
+    this.clipboard = new VsCodeClipboardAdapter();
+    this.handoffUseCase = new GenerateHandoffPromptUseCase(this.clipboard);
+    this.keepalivePolicy = new KeepalivePolicy({
+      maxCount: this.settings.keepaliveMaxCount,
+      leadSec: this.settings.keepaliveLeadSec,
+    });
+    this.alertTransport = new AlertClipboardFallbackTransport();
+    this.keepaliveCoordinator = this.createKeepaliveCoordinator();
+    this.statusBar = new StatusBarController();
+    this.mcpStatus = {
+      pluginPath: this.settings.agyDartPath,
+      pluginInstalled: false,
+      fast: { name: 'fast', status: 'missing', scope: 'none' },
+      context: { name: 'context', status: 'missing', scope: 'none' },
+      steeringInstalled: false,
+    };
+
+    this.viewProvider = new KiroContextViewProvider(context.extensionUri, (msg) => {
+      void this.handleWebviewMessage(msg);
+    });
+  }
+
+  private createMcpUseCase(): ManageAgyDartMcpUseCase {
+    return new ManageAgyDartMcpUseCase(
+      new KiroMcpConfigAdapter({
+        kiroHome: this.settings.kiroHome || undefined,
+        pluginPath: this.settings.agyDartPath,
+        commands: vscode.commands,
+      }),
+    );
+  }
+
+  private createKeepaliveCoordinator(): KeepaliveCoordinator {
+    const ideTransport = new IdeCommandKeepaliveTransport(vscode.commands);
+    const acpTransport = new AcpKeepaliveTransport({
+      kiroHome: this.settings.kiroHome || undefined,
+      cwdProvider: () => getWorkspacePaths()[0] ?? process.cwd(),
+    });
+    return new KeepaliveCoordinator(
+      this.keepalivePolicy,
+      [ideTransport, acpTransport],
+      this.alertTransport,
+    );
+  }
+
+  async start(): Promise<void> {
+    await this.keepaliveCoordinator.probeTransport();
+    await this.refreshAll();
+
+    this.tickTimer = setInterval(() => {
+      void this.onSecondTick();
+    }, 1000);
+
+    this.discoveryTimer = setInterval(() => {
+      void this.discoverSessionsAndMaybeSwitch();
+    }, 10_000);
+  }
+
+  onConfigurationChanged(): void {
+    this.settings = readSettings();
+    this.locator = new KiroSessionLocator(this.settings.kiroHome || undefined);
+    this.fixedPromptCollector = new ProjectFixedPromptCollector(this.settings.kiroHome || undefined);
+    this.mcpUseCase = this.createMcpUseCase();
+    this.keepaliveCoordinator = this.createKeepaliveCoordinator();
+    this.keepaliveCoordinator.updateConfig({
+      leadSec: this.settings.keepaliveLeadSec,
+      maxCount: this.settings.keepaliveMaxCount,
+    });
+    void this.keepaliveCoordinator.probeTransport().then(() => this.refreshAll());
+  }
+
+  async refreshAll(): Promise<void> {
+    const wsPaths = getWorkspacePaths();
+    const [sessions, mcpStatus, fixedPrompts] = await Promise.all([
+      this.locator.listWorkspaceSessions(wsPaths),
+      this.mcpUseCase.getStatus(wsPaths),
+      this.fixedPromptCollector.collect(wsPaths),
+      this.keepaliveCoordinator.probeTransport(),
+    ]);
+    this.sessions = sessions;
+    this.mcpStatus = mcpStatus;
+    this.externalFixedPrompts = fixedPrompts;
+
+    const target = this.pickTargetSession(sessions);
+    if (!target) {
+      this.detachSession();
+      this.pushViewState();
+      return;
+    }
+
+    if (this.activeSession?.id !== target.id) {
+      await this.attachSession(target);
+    } else {
+      this.activeSession = target;
+      this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(target.sessionDir);
+      const delta = await this.watcher.readIncremental();
+      this.applyEventDelta(delta.events, delta.wasReset);
+      await this.recomputeAndPublish();
+    }
+  }
+
+  async configureMcpWorkspace(): Promise<void> {
+    const wsPath = getWorkspacePaths()[0];
+    if (!wsPath) {
+      this.postToast('warn', '请先打开一个工作区文件夹后再执行一键配置');
+      return;
+    }
+    const result = await this.mcpUseCase.configureWorkspace(wsPath);
+    if (!result.ok) {
+      this.postToast('error', result.message);
+      return;
+    }
+    await this.refreshAll();
+    const backupNote = result.backupPath ? `（已备份 ${basename(result.backupPath)}）` : '';
+    this.postToast('info', `${result.message}${backupNote}`);
+  }
+
+  async openSteeringFile(): Promise<void> {
+    const wsPath = getWorkspacePaths()[0];
+    const targetPath =
+      this.mcpStatus.steeringPath ??
+      (wsPath ? this.mcpUseCase.getSteeringFilePath(wsPath) : undefined);
+
+    if (!targetPath) {
+      this.postToast('warn', '当前未打开工作区，无法定位 Steering 规则文件');
+      return;
+    }
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
+      await vscode.window.showTextDocument(doc, { preview: false });
+    } catch {
+      this.postToast('warn', '未找到独立 Steering 路由文件，请先点击「一键配置」生成');
+    }
+  }
+
+  async copyWarmHandoff(outputPath?: string): Promise<void> {
+    if (!this.activeSession) {
+      this.postToast('warn', '当前无活跃 Kiro 会话');
+      return;
+    }
+    const draft = await this.handoffUseCase.copyWarm({
+      session: this.activeSession,
+      outputPath,
+    });
+    this.postToast('info', `已复制「当前会话交接」提示词（${draft.stats.charCount} 字）`);
+  }
+
+  async copyColdHandoff(): Promise<void> {
+    if (!this.activeSession || !this.latestState) {
+      this.postToast('warn', '当前无活跃 Kiro 会话');
+      return;
+    }
+    const draft = await this.handoffUseCase.copyCold({
+      session: this.activeSession,
+      events: this.accumulatedEvents,
+      modifiedFiles: this.latestState.modifiedFiles,
+      maxChars: this.settings.coldHandoffMaxChars,
+    });
+    this.postToast('info', `已复制「新会话接续」提示词（${draft.stats.charCount} 字，纯本地零积分）`);
+  }
+
+  private async discoverSessionsAndMaybeSwitch(): Promise<void> {
+    const wsPaths = getWorkspacePaths();
+    this.sessions = await this.locator.listWorkspaceSessions(wsPaths);
+    if (this.selectionMode !== 'auto') {
+      return;
+    }
+    const newest = this.sessions[0] ?? null;
+    if (newest && newest.id !== this.activeSession?.id) {
+      await this.attachSession(newest);
+    }
+  }
+
+  private pickTargetSession(sessions: readonly SessionSummary[]): SessionSummary | null {
+    if (sessions.length === 0) {
+      return null;
+    }
+    if (this.selectionMode === 'manual' && this.selectedSessionId) {
+      const exact = sessions.find((s) => s.id === this.selectedSessionId);
+      if (exact) {
+        return exact;
+      }
+      this.selectionMode = 'auto';
+      this.selectedSessionId = null;
+    }
+    return sessions[0] ?? null;
+  }
+
+  private detachSession(): void {
+    this.watcher.dispose();
+    this.activeSession = null;
+    this.accumulatedEvents = [];
+    this.snapshotModifiedFiles = [];
+    this.toolSavings = undefined;
+    this.lastTurnCount = 0;
+    this.latestState = null;
+    this.keepaliveCoordinator.onSessionChanged(null);
+    this.statusBar.setIdle();
+  }
+
+  private async attachSession(session: SessionSummary): Promise<void> {
+    this.activeSession = session;
+    this.accumulatedEvents = [];
+    this.toolSavings = undefined;
+    this.lastTurnCount = 0;
+    this.keepaliveCoordinator.onSessionChanged(session.id);
+
+    this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(session.sessionDir);
+
+    const messagesPath = join(session.sessionDir, 'messages.jsonl');
+    this.watcher.attach(messagesPath);
+    const initial = await this.watcher.readIncremental();
+    this.applyEventDelta(initial.events, true);
+
+    await this.recomputeAndPublish();
+
+    this.watcher.startWatching((delta) => {
+      this.applyEventDelta(delta.events, delta.wasReset);
+      void this.onIncrementalEvents();
+    });
+  }
+
+  private applyEventDelta(events: readonly ParsedSessionEvent[], wasReset: boolean): void {
+    if (wasReset) {
+      this.accumulatedEvents = [...events];
+    } else if (events.length > 0) {
+      this.accumulatedEvents.push(...events);
+    }
+  }
+
+  private async onIncrementalEvents(): Promise<void> {
+    if (!this.activeSession) {
+      return;
+    }
+    this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(
+      this.activeSession.sessionDir,
+    );
+    await this.recomputeAndPublish();
+  }
+
+  private async recomputeAndPublish(): Promise<void> {
+    if (!this.activeSession) {
+      this.statusBar.setIdle();
+      this.pushViewState();
+      return;
+    }
+
+    const state = await this.monitorUseCase.evaluate({
+      session: this.activeSession,
+      events: this.accumulatedEvents,
+      snapshotModifiedFiles: this.snapshotModifiedFiles,
+      externalFixedPrompts: this.externalFixedPrompts,
+      explicitTtlSec: this.settings.explicitTtlSec > 0 ? this.settings.explicitTtlSec : undefined,
+    });
+
+    this.toolSavings = this.toolSavingsAggregator.aggregate(this.accumulatedEvents);
+
+    // If a new LLM step completed after a keepalive, feed its verdict to the circuit breaker
+    const currentTurns = state.cacheReport.turns;
+    if (currentTurns.length > this.lastTurnCount && currentTurns.length > 0) {
+      const latestTurn = currentTurns[currentTurns.length - 1]!;
+      const outcome = this.keepaliveCoordinator.observeTurnVerdict(latestTurn.verdict);
+      this.lastTurnCount = currentTurns.length;
+      if (outcome.circuitJustTripped) {
+        const msg = outcome.tripReason ?? '续温后仍观测到冷失效，断路器已熔断停用';
+        this.postToast('error', msg);
+        void vscode.window.showWarningMessage(`KiroContext：${msg}`);
+      }
+    }
+
+    this.latestState = state;
+    this.updateStatusBar(Date.now());
+    this.pushViewState();
+  }
+
+  private async onSecondTick(): Promise<void> {
+    if (!this.activeSession || !this.latestState) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    this.updateStatusBar(nowMs);
+
+    const remainingSec = this.latestState.ttlWindow.remainingSecAt(
+      this.latestState.cacheReport.lastLlmAtMs,
+      nowMs,
+    );
+    const anchorMs = this.latestState.cacheReport.lastLlmAtMs;
+    if (anchorMs === null) {
+      return;
+    }
+
+    const tickRes = await this.keepaliveCoordinator.tick({
+      sessionId: this.activeSession.id,
+      remainingTtlSec: remainingSec,
+      lastLlmAtMs: anchorMs,
+      promptText: this.settings.keepalivePromptText,
+    });
+
+    if (tickRes.alertTriggered && tickRes.alertResult) {
+      this.postToast(
+        tickRes.alertResult.ok ? 'info' : 'error',
+        tickRes.alertResult.ok
+          ? tickRes.alertResult.message
+          : `过期提醒失败：${tickRes.alertResult.message}`,
+      );
+    }
+
+    if (tickRes.autoTriggered && tickRes.autoResult) {
+      if (tickRes.autoResult.ok) {
+        if (tickRes.maxReachedNow) {
+          this.postToast('warn', '已自动发送续温短句；本会话已达续温次数上限，已自动暂停');
+          void vscode.window.showInformationMessage(
+            'KiroContext：已达到本会话最大续温次数上限，自动保活已自动停用。',
+          );
+        } else {
+          this.postToast('info', tickRes.autoResult.message);
+        }
+      } else if (tickRes.circuitJustTripped) {
+        const tripMsg =
+          this.keepaliveCoordinator.getSnapshot().tripReason ?? '连续续温失败，断路器已熔断停用';
+        this.postToast('error', tripMsg);
+        void vscode.window.showWarningMessage(`KiroContext：${tripMsg}`);
+      } else {
+        this.postToast('warn', tickRes.autoResult.message);
+      }
+    }
+
+    if (tickRes.alertTriggered || tickRes.autoTriggered) {
+      this.updateStatusBar(Date.now());
+      this.pushViewState();
+    }
+  }
+
+  private updateStatusBar(nowMs: number): void {
+    if (!this.activeSession || !this.latestState) {
+      this.statusBar.setIdle();
+      return;
+    }
+    const remainingSec = this.latestState.ttlWindow.remainingSecAt(
+      this.latestState.cacheReport.lastLlmAtMs,
+      nowMs,
+    );
+    const health = this.latestState.ttlWindow.statusAt(
+      this.latestState.cacheReport.lastLlmAtMs,
+      nowMs,
+    );
+
+    this.statusBar.update({
+      title: this.activeSession.title,
+      remainingSec,
+      ttlSec: this.latestState.ttlWindow.ttlSec,
+      health,
+      contextPct: this.latestState.cacheReport.latestContextPct,
+      keepaliveEnabled: this.keepaliveCoordinator.getSnapshot().enabled,
+    });
+  }
+
+  private buildViewModel(): SidebarViewModel {
+    const nowMs = Date.now();
+    const sessionItems = this.sessions.map((s) => ({
+      id: s.id,
+      shortId: SessionId.create(s.id).short(),
+      title: s.title,
+      modelDisplay: s.modelDisplay,
+      lastModifiedAt: s.lastModifiedAt,
+    }));
+
+    const kaSnap = this.keepaliveCoordinator.getSnapshot();
+    const mcpWithSavings: AgyDartStatusSnapshot = {
+      ...this.mcpStatus,
+      savings: this.toolSavings,
+    };
+
+    if (!this.activeSession || !this.latestState) {
+      return {
+        hasSession: false,
+        selectionMode: this.selectionMode,
+        sessions: sessionItems,
+        contextPct: 0,
+        recentTurns: [],
+        keepalive: {
+          ...kaSnap,
+          promptText: this.settings.keepalivePromptText,
+        },
+        handoff: {
+          primaryMode: 'cold',
+          modifiedFileCount: 0,
+          recentUserCount: 0,
+          hasAssistantConclusion: false,
+          coldMaxChars: this.settings.coldHandoffMaxChars,
+        },
+        mcpStatus: mcpWithSavings,
+        updatedAtMs: nowMs,
+      };
+    }
+
+    const state = this.latestState;
+    const remainingSec = state.ttlWindow.remainingSecAt(state.cacheReport.lastLlmAtMs, nowMs);
+    const health = state.ttlWindow.statusAt(state.cacheReport.lastLlmAtMs, nowMs);
+    const coldPreview = this.handoffUseCase.previewCold({
+      session: this.activeSession,
+      events: this.accumulatedEvents,
+      modifiedFiles: state.modifiedFiles,
+      maxChars: this.settings.coldHandoffMaxChars,
+    });
+
+    return {
+      hasSession: true,
+      selectionMode: this.selectionMode,
+      sessions: sessionItems,
+      activeSession: {
+        id: this.activeSession.id,
+        shortId: SessionId.create(this.activeSession.id).short(),
+        title: this.activeSession.title,
+        modelId: this.activeSession.modelId,
+        modelDisplay: this.activeSession.modelDisplay,
+        status: this.activeSession.status,
+      },
+      ttl: {
+        ttlSec: state.ttlWindow.ttlSec,
+        remainingSec,
+        lastLlmAtMs: state.cacheReport.lastLlmAtMs,
+        source: state.ttlWindow.source,
+        confidence: state.ttlWindow.confidence,
+        health,
+        lowerBoundSec: state.ttlWindow.lowerBoundSec,
+        upperBoundSec: state.ttlWindow.upperBoundSec,
+      },
+      contextPct: state.cacheReport.latestContextPct,
+      kpi: state.cacheReport.kpi,
+      composition: state.composition,
+      recentTurns: state.cacheReport.recentTurns,
+      keepalive: {
+        ...kaSnap,
+        promptText: this.settings.keepalivePromptText,
+      },
+      handoff: {
+        primaryMode: remainingSec > 0 ? 'warm' : 'cold',
+        modifiedFileCount: coldPreview.stats.modifiedFileCount,
+        recentUserCount: coldPreview.stats.recentUserCount,
+        hasAssistantConclusion: coldPreview.stats.hasAssistantConclusion,
+        coldMaxChars: this.settings.coldHandoffMaxChars,
+      },
+      mcpStatus: mcpWithSavings,
+      updatedAtMs: nowMs,
+    };
+  }
+
+  private pushViewState(): void {
+    this.viewProvider.postMessage({ type: 'state', payload: this.buildViewModel() });
+  }
+
+  private postToast(level: 'info' | 'warn' | 'error', text: string): void {
+    this.viewProvider.postMessage({ type: 'toast', payload: { level, text } });
+  }
+
+  private async handleWebviewMessage(msg: WebviewToHostMessage): Promise<void> {
+    switch (msg.type) {
+      case 'ready':
+        this.pushViewState();
+        return;
+      case 'refresh':
+        await this.refreshAll();
+        this.postToast('info', '已刷新会话状态');
+        return;
+      case 'copySessionId':
+        if (!this.activeSession) {
+          this.postToast('warn', '当前无活跃 Kiro 会话');
+          return;
+        }
+        await this.clipboard.writeText(this.activeSession.id);
+        this.postToast('info', `已复制完整会话 ID（${SessionId.create(this.activeSession.id).short()}）`);
+        return;
+      case 'selectSession':
+        if (msg.sessionId === 'auto') {
+          this.selectionMode = 'auto';
+          this.selectedSessionId = null;
+        } else {
+          this.selectionMode = 'manual';
+          this.selectedSessionId = msg.sessionId;
+        }
+        await this.refreshAll();
+        return;
+      case 'toggleKeepalive': {
+        const res = this.keepaliveCoordinator.setAutoEnabled(msg.enabled);
+        if (!res.ok && res.reason) {
+          this.postToast('warn', res.reason);
+        }
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        return;
+      }
+      case 'toggleExpiryAlert':
+        this.keepaliveCoordinator.setExpiryAlertEnabled(msg.enabled);
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        return;
+      case 'updateKeepaliveConfig':
+        this.keepaliveCoordinator.updateConfig({
+          leadSec: msg.leadSec,
+          maxCount: msg.maxCount,
+        });
+        this.pushViewState();
+        return;
+      case 'resetKeepalive':
+        this.keepaliveCoordinator.reset();
+        this.pushViewState();
+        this.postToast('info', '已重置续温计数与断路器');
+        return;
+      case 'copyKeepalivePrompt':
+        await this.clipboard.writeText(this.settings.keepalivePromptText);
+        this.postToast('info', '已复制续温短句到剪贴板');
+        return;
+      case 'copyWarmHandoff':
+        await this.copyWarmHandoff(msg.outputPath);
+        return;
+      case 'copyColdHandoff':
+        await this.copyColdHandoff();
+        return;
+      case 'requestColdPreview':
+        if (!this.activeSession || !this.latestState) {
+          return;
+        }
+        {
+          const draft = this.handoffUseCase.previewCold({
+            session: this.activeSession,
+            events: this.accumulatedEvents,
+            modifiedFiles: this.latestState.modifiedFiles,
+            maxChars: this.settings.coldHandoffMaxChars,
+          });
+          this.viewProvider.postMessage({
+            type: 'handoffPreview',
+            payload: {
+              mode: 'cold',
+              prompt: draft.prompt,
+              charCount: draft.stats.charCount,
+            },
+          });
+        }
+        return;
+      case 'configureMcp':
+        await this.configureMcpWorkspace();
+        return;
+      case 'openSteering':
+        await this.openSteeringFile();
+        return;
+    }
+  }
+
+  dispose(): void {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    if (this.discoveryTimer) {
+      clearInterval(this.discoveryTimer);
+      this.discoveryTimer = null;
+    }
+    this.watcher.dispose();
+    this.statusBar.dispose();
+  }
+}
+
+export function activate(context: vscode.ExtensionContext): void {
+  const controller = new KiroContextController(context);
+
+  context.subscriptions.push(
+    controller,
+    vscode.window.registerWebviewViewProvider(
+      KiroContextViewProvider.viewType,
+      controller.viewProvider,
+      { webviewOptions: { retainContextWhenHidden: true } },
+    ),
+    vscode.commands.registerCommand('kiroContext.focus', () => {
+      controller.viewProvider.reveal();
+    }),
+    vscode.commands.registerCommand('kiroContext.refresh', () => {
+      void controller.refreshAll();
+    }),
+    vscode.commands.registerCommand('kiroContext.copyWarmHandoff', () => {
+      void controller.copyWarmHandoff();
+    }),
+    vscode.commands.registerCommand('kiroContext.copyColdHandoff', () => {
+      void controller.copyColdHandoff();
+    }),
+    vscode.commands.registerCommand('kiroContext.configureMcp', () => {
+      void controller.configureMcpWorkspace();
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('kiroContext')) {
+        controller.onConfigurationChanged();
+      }
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void controller.refreshAll();
+    }),
+  );
+
+  void controller.start();
+}
+
+export function deactivate(): void {
+  // All disposables are cleaned up via context.subscriptions
+}

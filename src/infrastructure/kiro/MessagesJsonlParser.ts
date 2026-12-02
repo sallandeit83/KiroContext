@@ -1,0 +1,329 @@
+import type { ParsedSessionEvent, SteeringDocStats } from '../../domain/models/SessionSnapshot';
+import { countCjkChars } from '../../domain/services/TokenEstimator';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
+  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
+}
+
+function asString(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return '';
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return '';
+  }
+}
+
+function asFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function decodeUriBasename(uriOrPath: string): string {
+  let decoded = uriOrPath;
+  try {
+    decoded = decodeURIComponent(uriOrPath);
+  } catch {
+    // Keep raw string if URI has malformed percent sequences
+  }
+  const normalized = decoded.replace(/\\/g, '/');
+  return normalized.split('/').pop() || uriOrPath;
+}
+
+function extractSteeringDocs(rawDocs: unknown): SteeringDocStats[] {
+  if (!Array.isArray(rawDocs)) {
+    return [];
+  }
+  const docs: SteeringDocStats[] = [];
+  for (let i = 0; i < rawDocs.length; i++) {
+    const item = rawDocs[i];
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (!trimmed) {
+        continue;
+      }
+      docs.push({
+        id: trimmed,
+        displayName: decodeUriBasename(trimmed),
+        chars: 0,
+        cjkChars: 0,
+      });
+      continue;
+    }
+    if (!isRecord(item)) {
+      continue;
+    }
+    const displayName =
+      asString(getOwn(item, 'displayName')) ||
+      asString(getOwn(item, 'name')) ||
+      undefined;
+    const id =
+      asString(getOwn(item, 'id')) ||
+      displayName ||
+      asString(getOwn(item, 'path')) ||
+      `doc-${i}`;
+    const content = asString(getOwn(item, 'content'));
+    docs.push({
+      id,
+      displayName,
+      chars: content.length,
+      cjkChars: countCjkChars(content),
+    });
+  }
+  return docs;
+}
+
+const SAVINGS_MARKER_RE =
+  /truncated|keptOutBytes|savedBytes|totalRawBytes|savingsPercent|tokensKeptOut|tokensSaved|omitted/i;
+
+function unwrapMcpResponseText(rawContent: string): string {
+  const trimmed = rawContent.trim();
+  if (!trimmed.startsWith('{') || !trimmed.includes('"response"')) {
+    return rawContent;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      const resp = getOwn(parsed, 'response');
+      if (typeof resp === 'string') {
+        return resp;
+      }
+    }
+  } catch {
+    // Fallback to raw content
+  }
+  return rawContent;
+}
+
+function extractResultSnippet(rawContent: string): string | undefined {
+  if (!rawContent || !SAVINGS_MARKER_RE.test(rawContent)) {
+    return undefined;
+  }
+  const unwrapped = unwrapMcpResponseText(rawContent);
+  if (!SAVINGS_MARKER_RE.test(unwrapped)) {
+    return undefined;
+  }
+  if (unwrapped.length <= 4096) {
+    return unwrapped;
+  }
+  const matchedLines = unwrapped
+    .split(/\r?\n/)
+    .filter((line) => SAVINGS_MARKER_RE.test(line));
+  if (matchedLines.length === 0) {
+    return unwrapped.slice(0, 2048);
+  }
+  return matchedLines.join('\n').slice(0, 2048);
+}
+
+function extractEditedFilePath(toolName: string, args: unknown): string | undefined {
+  if (!isRecord(args)) {
+    return undefined;
+  }
+  if (toolName === 'fs_write' || toolName === 'str_replace') {
+    const p = getOwn(args, 'path');
+    return typeof p === 'string' && p.trim() ? p.trim() : undefined;
+  }
+  if (toolName === 'delete_file') {
+    const p = getOwn(args, 'targetFile') ?? getOwn(args, 'path');
+    return typeof p === 'string' && p.trim() ? p.trim() : undefined;
+  }
+  return undefined;
+}
+
+export class MessagesJsonlParser {
+  private pendingLineBuffer = '';
+  public corruptLineCount = 0;
+
+  constructor(private readonly onCorruptLine?: (line: string, error: unknown) => void) {}
+
+  reset(): void {
+    this.pendingLineBuffer = '';
+    this.corruptLineCount = 0;
+  }
+
+  feedChunk(chunk: string): ParsedSessionEvent[] {
+    if (!chunk) {
+      return [];
+    }
+    const combined = this.pendingLineBuffer + chunk;
+    const lines = combined.split(/\r?\n/);
+    this.pendingLineBuffer = lines.pop() ?? '';
+
+    const events: ParsedSessionEvent[] = [];
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        continue;
+      }
+      const parsed = this.parseLine(trimmed);
+      if (parsed) {
+        events.push(parsed);
+      }
+    }
+    return events;
+  }
+
+  flush(): ParsedSessionEvent[] {
+    const trimmed = this.pendingLineBuffer.trim();
+    this.pendingLineBuffer = '';
+    if (!trimmed) {
+      return [];
+    }
+    const parsed = this.parseLine(trimmed);
+    return parsed ? [parsed] : [];
+  }
+
+  private parseLine(line: string): ParsedSessionEvent | null {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch (err) {
+      this.corruptLineCount += 1;
+      this.onCorruptLine?.(line, err);
+      return null;
+    }
+
+    if (!isRecord(raw)) {
+      this.corruptLineCount += 1;
+      return null;
+    }
+
+    const timestampStr = getOwn(raw, 'timestamp');
+    const parsedTs = typeof timestampStr === 'string' ? Date.parse(timestampStr) : NaN;
+    const timestampMs = Number.isFinite(parsedTs) ? parsedTs : 0;
+
+    const payload = getOwn(raw, 'payload');
+    if (!isRecord(payload)) {
+      return { type: 'other', timestampMs, rawType: 'unknown' };
+    }
+
+    const payloadType = asString(getOwn(payload, 'type'));
+    switch (payloadType) {
+      case 'session_start': {
+        const content = asString(getOwn(payload, 'content'));
+        const steeringDocs = extractSteeringDocs(getOwn(payload, 'steeringDocuments'));
+        return {
+          type: 'session_start',
+          timestampMs,
+          contentChars: content.length,
+          contentCjkChars: countCjkChars(content),
+          steeringDocs,
+        };
+      }
+      case 'steering_inclusion': {
+        const docs = extractSteeringDocs(getOwn(payload, 'documents'));
+        return {
+          type: 'steering_inclusion',
+          timestampMs,
+          docs,
+        };
+      }
+      case 'user': {
+        const content = asString(getOwn(payload, 'content'));
+        const docsRaw = getOwn(payload, 'documents');
+        const docsText = Array.isArray(docsRaw) && docsRaw.length > 0 ? asString(docsRaw) : '';
+        const totalText = content + docsText;
+        return {
+          type: 'user',
+          timestampMs,
+          content,
+          chars: totalText.length,
+          cjkChars: countCjkChars(totalText),
+        };
+      }
+      case 'assistant': {
+        const content = asString(getOwn(payload, 'content'));
+        const opRaw = getOwn(payload, 'operationType');
+        const operationType =
+          opRaw === 'Reasoning' ? 'Reasoning' : opRaw === 'Say' ? 'Say' : 'Other';
+        return {
+          type: 'assistant',
+          timestampMs,
+          operationType,
+          content,
+          chars: content.length,
+          cjkChars: countCjkChars(content),
+        };
+      }
+      case 'tool_call': {
+        const toolCallId = asString(getOwn(payload, 'toolCallId'));
+        const toolName = asString(getOwn(payload, 'toolName'));
+        const args = getOwn(payload, 'args');
+        const argsText = toolName + asString(args);
+        const meta = getOwn(payload, '_meta');
+        let toolOrigin: string | undefined;
+        let serverName: string | undefined;
+        if (isRecord(meta)) {
+          const kiro = getOwn(meta, 'kiro');
+          if (isRecord(kiro)) {
+            const origin = getOwn(kiro, 'toolOrigin');
+            if (typeof origin === 'string') {
+              toolOrigin = origin;
+            }
+            const srv = getOwn(kiro, 'serverName');
+            if (typeof srv === 'string' && srv.trim()) {
+              serverName = srv.trim();
+            }
+          }
+        }
+        return {
+          type: 'tool_call',
+          timestampMs,
+          toolCallId,
+          toolName,
+          argsChars: argsText.length,
+          argsCjkChars: countCjkChars(argsText),
+          editedFilePath: extractEditedFilePath(toolName, args),
+          toolOrigin,
+          serverName,
+        };
+      }
+      case 'tool_result': {
+        const toolCallId = asString(getOwn(payload, 'toolCallId'));
+        const content = asString(getOwn(payload, 'content'));
+        const success = getOwn(payload, 'success') !== false;
+        const resultSnippet = extractResultSnippet(content);
+        return {
+          type: 'tool_result',
+          timestampMs,
+          toolCallId,
+          chars: content.length,
+          cjkChars: countCjkChars(content),
+          success,
+          resultSnippet,
+        };
+      }
+      case 'session_metadata': {
+        const key = asString(getOwn(payload, 'key'));
+        const value = getOwn(payload, 'value');
+        if (key === 'creditSplit' && isRecord(value)) {
+          return {
+            type: 'credit_split',
+            timestampMs,
+            main: asFiniteNumber(getOwn(value, 'main')),
+            delegated: asFiniteNumber(getOwn(value, 'delegated')),
+            auxiliary: asFiniteNumber(getOwn(value, 'auxiliary')),
+          };
+        }
+        if (key === 'contextUsage' && isRecord(value)) {
+          return {
+            type: 'context_usage',
+            timestampMs,
+            usagePercentage: asFiniteNumber(getOwn(value, 'usagePercentage')),
+          };
+        }
+        return { type: 'other', timestampMs, rawType: `session_metadata:${key}` };
+      }
+      default:
+        return { type: 'other', timestampMs, rawType: payloadType || 'unknown' };
+    }
+  }
+}

@@ -1,0 +1,130 @@
+import type {
+  ContextComposition,
+  ExternalFixedPromptStats,
+} from '../domain/models/ContextComposition';
+import type { ParsedSessionEvent, SessionSummary } from '../domain/models/SessionSnapshot';
+import type { CacheEvaluationReport } from '../domain/models/TurnMetric';
+import type { CalibrationStorePort } from '../domain/ports/CalibrationStorePort';
+import { CacheEstimator } from '../domain/services/CacheEstimator';
+import { ContextCompositionAnalyzer } from '../domain/services/ContextCompositionAnalyzer';
+import {
+  EmpiricalTtlCalibrator,
+  type TtlObservation,
+} from '../domain/services/EmpiricalTtlCalibrator';
+import { ContextUsage } from '../domain/value-objects/ContextUsage';
+import type { TtlHealthStatus, TtlWindow } from '../domain/value-objects/TtlWindow';
+
+export interface MonitorEvaluateInput {
+  readonly session: SessionSummary;
+  readonly events: readonly ParsedSessionEvent[];
+  readonly snapshotModifiedFiles: readonly string[];
+  readonly externalFixedPrompts?: ExternalFixedPromptStats;
+  readonly nowMs?: number;
+  readonly explicitTtlSec?: number;
+}
+
+export interface SessionMonitorState {
+  readonly session: SessionSummary;
+  readonly composition: ContextComposition;
+  readonly cacheReport: CacheEvaluationReport;
+  readonly ttlWindow: TtlWindow;
+  readonly remainingTtlSec: number;
+  readonly ttlHealth: TtlHealthStatus;
+  readonly modifiedFiles: readonly string[];
+  readonly lastUpdatedAtMs: number;
+}
+
+export class MonitorActiveSessionUseCase {
+  private readonly compositionAnalyzer: ContextCompositionAnalyzer;
+  private readonly cacheEstimator: CacheEstimator;
+  private readonly ttlCalibrator: EmpiricalTtlCalibrator;
+
+  constructor(
+    private readonly calibrationStore: CalibrationStorePort,
+    deps?: {
+      compositionAnalyzer?: ContextCompositionAnalyzer;
+      cacheEstimator?: CacheEstimator;
+      ttlCalibrator?: EmpiricalTtlCalibrator;
+    },
+  ) {
+    this.compositionAnalyzer = deps?.compositionAnalyzer ?? new ContextCompositionAnalyzer();
+    this.cacheEstimator = deps?.cacheEstimator ?? new CacheEstimator();
+    this.ttlCalibrator = deps?.ttlCalibrator ?? new EmpiricalTtlCalibrator();
+  }
+
+  async evaluate(input: MonitorEvaluateInput): Promise<SessionMonitorState> {
+    const nowMs = input.nowMs ?? Date.now();
+    const cacheReport = this.cacheEstimator.evaluate(input.session.modelId, input.events);
+
+    const contextUsage = ContextUsage.create(cacheReport.latestContextPct);
+    const anchoredTokens =
+      contextUsage.percentage > 0
+        ? contextUsage.estimatedTokens(cacheReport.contextWindowTokens)
+        : undefined;
+
+    const composition = this.compositionAnalyzer.analyze(input.events, {
+      anchoredTotalTokens: anchoredTokens,
+      externalFixedPrompts: input.externalFixedPrompts,
+    });
+
+    const newObservations: TtlObservation[] = cacheReport.turns
+      .filter((t) => t.isCalibrationCandidate && t.stepGapSec !== null && (t.verdict === 'HIT' || t.verdict === 'MISS'))
+      .map((t) => ({
+        gapSec: t.stepGapSec!,
+        outcome: t.verdict as 'HIT' | 'MISS',
+        observedAtMs: t.timestampMs,
+        sessionId: input.session.id,
+      }));
+
+    const existingState = await this.calibrationStore.load(input.session.modelId);
+    const mergedObservations = this.ttlCalibrator.mergeObservations(
+      existingState?.observations ?? [],
+      newObservations,
+    );
+
+    if (
+      newObservations.length > 0 &&
+      mergedObservations.length !== (existingState?.observations.length ?? 0)
+    ) {
+      await this.calibrationStore.save(input.session.modelId, {
+        modelId: input.session.modelId,
+        observations: mergedObservations,
+        updatedAtMs: nowMs,
+      });
+    }
+
+    const ttlWindow = this.ttlCalibrator.computeWindow({
+      modelId: input.session.modelId,
+      defaultTtlSec: cacheReport.defaultTtlSec,
+      observations: mergedObservations,
+      currentSessionId: input.session.id,
+      explicitTtlSec: input.explicitTtlSec,
+    });
+
+    const remainingTtlSec = ttlWindow.remainingSecAt(cacheReport.lastLlmAtMs, nowMs);
+    const ttlHealth = ttlWindow.statusAt(cacheReport.lastLlmAtMs, nowMs);
+
+    const modifiedFileSet = new Set<string>();
+    for (const evt of input.events) {
+      if (evt.type === 'tool_call' && evt.editedFilePath) {
+        modifiedFileSet.add(evt.editedFilePath.replace(/\\/g, '/'));
+      }
+    }
+    for (const file of input.snapshotModifiedFiles) {
+      if (file.trim()) {
+        modifiedFileSet.add(file.replace(/\\/g, '/'));
+      }
+    }
+
+    return {
+      session: input.session,
+      composition,
+      cacheReport,
+      ttlWindow,
+      remainingTtlSec,
+      ttlHealth,
+      modifiedFiles: [...modifiedFileSet].sort(),
+      lastUpdatedAtMs: nowMs,
+    };
+  }
+}

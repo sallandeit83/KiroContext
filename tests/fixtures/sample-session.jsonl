@@ -1,0 +1,14 @@
+{"id":"evt-1","timestamp":"2026-12-01T10:00:00.000Z","payload":{"type":"session_start","content":"System prompt baseline for Kiro workspace.","steeringDocuments":[{"id":"steer-1","displayName":"AGENTS.md","content":"Follow Clean Architecture and TDD strictly.","scope":"workspace"}]}}
+{"id":"evt-2","timestamp":"2026-12-01T10:00:01.000Z","payload":{"type":"user","content":"请帮我重构订单服务并补齐单元测试。","documents":[],"images":[]}}
+{"id":"evt-3","timestamp":"2026-12-01T10:00:02.000Z","payload":{"type":"assistant","operationType":"Reasoning","content":"先读取 OrderService.ts 了解现有逻辑。","executionId":"exec-1","turnId":"turn-1"}}
+{"id":"evt-4","timestamp":"2026-12-01T10:00:03.000Z","payload":{"type":"tool_call","toolCallId":"tc-1","toolName":"read_file","args":{"path":"src/order/OrderService.ts"},"status":"completed","_meta":{"kiro":{"toolOrigin":"builtin"}}}}
+{"id":"evt-5","timestamp":"2026-12-01T10:00:03.500Z","payload":{"type":"tool_result","toolCallId":"tc-1","content":"export class OrderService { create() { return true; } }","success":true,"durationMs":12,"status":"completed"}}
+{"id":"evt-6","timestamp":"2026-12-01T10:00:04.000Z","payload":{"type":"tool_call","toolCallId":"tc-2","toolName":"str_replace","args":{"path":"src/order/OrderService.ts","old_str":"return true;","new_str":"return { ok: true };"},"status":"completed"}}
+{"id":"evt-7","timestamp":"2026-12-01T10:00:04.200Z","payload":{"type":"tool_result","toolCallId":"tc-2","content":"Successfully replaced 1 occurrence.","success":true,"durationMs":8,"status":"completed"}}
+{"id":"evt-8","timestamp":"2026-12-01T10:00:05.000Z","payload":{"type":"tool_call","toolCallId":"tc-3","toolName":"fs_write","args":{"path":"tests/order/OrderService.test.ts","content":"test('creates order', () => {});"},"status":"completed"}}
+{"id":"evt-9","timestamp":"2026-12-01T10:00:05.200Z","payload":{"type":"tool_result","toolCallId":"tc-3","content":"Wrote file successfully.","success":true,"durationMs":6,"status":"completed"}}
+{"id":"evt-10","timestamp":"2026-12-01T10:00:06.000Z","payload":{"type":"tool_call","toolCallId":"tc-4","toolName":"delete_file","args":{"targetFile":"src/order/LegacyOrder.ts"},"status":"completed"}}
+{"id":"evt-11","timestamp":"2026-12-01T10:00:06.200Z","payload":{"type":"tool_result","toolCallId":"tc-4","content":"Deleted file.","success":true,"durationMs":5,"status":"completed"}}
+{"id":"evt-12","timestamp":"2026-12-01T10:00:07.000Z","payload":{"type":"assistant","operationType":"Say","content":"已完成 OrderService 重构并补充了对应单元测试。","executionId":"exec-1","turnId":"turn-1"}}
+{"id":"evt-13","timestamp":"2026-12-01T10:00:07.100Z","payload":{"type":"session_metadata","key":"creditSplit","value":{"main":1.42,"delegated":0,"auxiliary":0.01}}}
+{"id":"evt-14","timestamp":"2026-12-01T10:00:07.105Z","payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":12.5}}}

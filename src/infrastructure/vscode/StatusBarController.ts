@@ -1,0 +1,56 @@
+import * as vscode from 'vscode';
+import type { TtlHealthStatus } from '../../domain/value-objects/TtlWindow';
+
+function formatMinSec(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export class StatusBarController implements vscode.Disposable {
+  private readonly item: vscode.StatusBarItem;
+
+  constructor() {
+    this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 95);
+    this.item.command = 'kiroContext.focus';
+    this.setIdle();
+    this.item.show();
+  }
+
+  setIdle(): void {
+    this.item.text = '$(pulse) KiroContext: 待机';
+    this.item.tooltip = '当前工作区未检测到活跃 Kiro 会话（点击打开 KiroContext 面板）';
+    this.item.backgroundColor = undefined;
+  }
+
+  update(params: {
+    readonly title: string;
+    readonly remainingSec: number;
+    readonly ttlSec: number;
+    readonly health: TtlHealthStatus;
+    readonly contextPct: number;
+    readonly keepaliveEnabled: boolean;
+  }): void {
+    const ctxText = `${params.contextPct.toFixed(1)}%`;
+    const kaBadge = params.keepaliveEnabled ? ' · KA' : '';
+
+    if (params.health === 'expired') {
+      this.item.text = `$(circle-slash) TTL 已过期 | Ctx ${ctxText}${kaBadge}`;
+      this.item.backgroundColor = undefined;
+    } else {
+      const icon = params.health === 'danger' ? '$(warning)' : '$(flame)';
+      this.item.text = `${icon} TTL ${formatMinSec(params.remainingSec)} | Ctx ${ctxText}${kaBadge}`;
+      this.item.backgroundColor =
+        params.health === 'danger'
+          ? new vscode.ThemeColor('statusBarItem.warningBackground')
+          : undefined;
+    }
+
+    this.item.tooltip = `KiroContext · ${params.title}\n剩余 TTL: ${formatMinSec(params.remainingSec)} / ${formatMinSec(params.ttlSec)}\n上下文占用: ${ctxText}\n点击打开侧边栏`;
+  }
+
+  dispose(): void {
+    this.item.dispose();
+  }
+}

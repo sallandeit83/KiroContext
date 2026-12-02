@@ -1,0 +1,64 @@
+import { describe, expect, it } from 'vitest';
+import { MonitorActiveSessionUseCase } from '../../src/application/MonitorActiveSessionUseCase';
+import type { CalibrationStorePort, ModelTtlCalibrationState } from '../../src/domain/ports/CalibrationStorePort';
+import type { ParsedSessionEvent, SessionSummary } from '../../src/domain/models/SessionSnapshot';
+
+class InMemoryCalibrationStore implements CalibrationStorePort {
+  private readonly map = new Map<string, ModelTtlCalibrationState>();
+  async load(modelId: string): Promise<ModelTtlCalibrationState | null> {
+    return this.map.get(modelId) ?? null;
+  }
+  async save(modelId: string, state: ModelTtlCalibrationState): Promise<void> {
+    this.map.set(modelId, state);
+  }
+}
+
+describe('MonitorActiveSessionUseCase', () => {
+  it('combines composition, cache KPIs, empirical TTL calibration, and modified files into a snapshot', async () => {
+    const store = new InMemoryCalibrationStore();
+    const useCase = new MonitorActiveSessionUseCase(store);
+    const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+
+    const session: SessionSummary = {
+      id: 'sess_1234567890abcdef',
+      workspaceHash: 'ws1',
+      title: '测试会话',
+      modelId: 'claude-opus-5.5',
+      modelDisplay: 'Claude Opus 5.5',
+      workspacePaths: ['d:\\Work\\KiroContext'],
+      status: 'active',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      lastModifiedAt: '2026-12-01T10:06:00.000Z',
+      sessionDir: 'd:/tmp/sess_1',
+    };
+
+    const events: ParsedSessionEvent[] = [
+      { type: 'user', timestampMs: t0, content: '开始任务', chars: 4, cjkChars: 4 },
+      { type: 'tool_call', timestampMs: t0 + 1000, toolCallId: 'tc1', toolName: 'fs_write', argsChars: 40, argsCjkChars: 0, editedFilePath: 'src/a.ts' },
+      { type: 'credit_split', timestampMs: t0 + 2000, main: 2.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 2005, usagePercentage: 16.0 },
+      { type: 'credit_split', timestampMs: t0 + 292_000, main: 2.56, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 292_005, usagePercentage: 16.0 },
+      { type: 'credit_split', timestampMs: t0 + 622_000, main: 4.52, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 622_005, usagePercentage: 16.0 },
+    ];
+
+    const state = await useCase.evaluate({
+      session,
+      events,
+      snapshotModifiedFiles: ['src/b.ts'],
+      nowMs: t0 + 682_005,
+    });
+
+    expect(state.modifiedFiles).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(state.cacheReport.kpi.hitCount).toBe(1);
+    expect(state.cacheReport.kpi.missCount).toBe(1);
+    expect(state.ttlWindow.ttlSec).toBe(310);
+    expect(state.ttlWindow.source).toBe('session');
+    expect(state.remainingTtlSec).toBe(250);
+    expect(state.ttlHealth).toBe('safe');
+
+    const persisted = await store.load('claude-opus-5.5');
+    expect(persisted?.observations).toHaveLength(2);
+  });
+});

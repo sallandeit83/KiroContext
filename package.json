@@ -1,0 +1,123 @@
+{
+  "name": "kiro-context",
+  "displayName": "Kiro Context",
+  "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
+  "version": "0.1.0",
+  "publisher": "kiro-context-local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "kiroContext",
+          "title": "Kiro Context",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "kiroContext": [
+        {
+          "type": "webview",
+          "id": "kiroContext.sidebar",
+          "name": "Kiro Context"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "kiroContext.focus",
+        "title": "Kiro Context: 打开监控侧边栏"
+      },
+      {
+        "command": "kiroContext.refresh",
+        "title": "Kiro Context: 刷新会话状态"
+      },
+      {
+        "command": "kiroContext.copyWarmHandoff",
+        "title": "Kiro Context: 复制当前会话交接提示"
+      },
+      {
+        "command": "kiroContext.copyColdHandoff",
+        "title": "Kiro Context: 复制新会话接续提示"
+      },
+      {
+        "command": "kiroContext.configureMcp",
+        "title": "Kiro Context: 一键配置 Context-Care MCP"
+      }
+    ],
+    "configuration": {
+      "title": "Kiro Context",
+      "properties": {
+        "kiroContext.kiroHome": {
+          "type": "string",
+          "default": "",
+          "description": "自定义 Kiro 数据目录路径（留空默认使用 ~/.kiro）"
+        },
+        "kiroContext.agyDartPath": {
+          "type": "string",
+          "default": "C:\\Users\\admin\\.gemini\\config\\plugins\\agy-dart",
+          "description": "本机 agy-dart 插件目录路径（Context-Care MCP 的 fast/context 服务端路径）"
+        },
+        "kiroContext.coldHandoffMaxChars": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 1500,
+          "maximum": 5000,
+          "description": "冷态「新会话接续」本地拼装提示词字符上限"
+        },
+        "kiroContext.keepaliveLeadSec": {
+          "type": "number",
+          "default": 40,
+          "minimum": 15,
+          "maximum": 180,
+          "description": "自动续温提前触发秒数（相对当前有效 TTL）"
+        },
+        "kiroContext.keepaliveMaxCount": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "单会话最大续温次数上限"
+        },
+        "kiroContext.explicitTtlSec": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "手动覆盖提示词缓存 TTL（秒）；0 表示启用实证校准/默认"
+        },
+        "kiroContext.keepalivePromptText": {
+          "type": "string",
+          "default": "仅回复 OK 以保持上下文缓存热度，请勿调用任何工具或修改任何内容。",
+          "description": "续温短句文案（保活与一键复制使用）"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "package": "node scripts/build.mjs && npx @vscode/vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.3.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}
