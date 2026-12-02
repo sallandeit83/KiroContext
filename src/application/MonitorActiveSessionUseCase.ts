@@ -6,6 +6,7 @@ import type { ParsedSessionEvent, SessionSummary } from '../domain/models/Sessio
 import type { CacheEvaluationReport } from '../domain/models/TurnMetric';
 import type { CalibrationStorePort } from '../domain/ports/CalibrationStorePort';
 import { CacheEstimator } from '../domain/services/CacheEstimator';
+import { CacheMissAttributor } from '../domain/services/CacheMissAttributor';
 import { ContextCompositionAnalyzer } from '../domain/services/ContextCompositionAnalyzer';
 import {
   EmpiricalTtlCalibrator,
@@ -38,6 +39,7 @@ export class MonitorActiveSessionUseCase {
   private readonly compositionAnalyzer: ContextCompositionAnalyzer;
   private readonly cacheEstimator: CacheEstimator;
   private readonly ttlCalibrator: EmpiricalTtlCalibrator;
+  private readonly missAttributor: CacheMissAttributor;
 
   constructor(
     private readonly calibrationStore: CalibrationStorePort,
@@ -45,11 +47,13 @@ export class MonitorActiveSessionUseCase {
       compositionAnalyzer?: ContextCompositionAnalyzer;
       cacheEstimator?: CacheEstimator;
       ttlCalibrator?: EmpiricalTtlCalibrator;
+      missAttributor?: CacheMissAttributor;
     },
   ) {
     this.compositionAnalyzer = deps?.compositionAnalyzer ?? new ContextCompositionAnalyzer();
     this.cacheEstimator = deps?.cacheEstimator ?? new CacheEstimator();
     this.ttlCalibrator = deps?.ttlCalibrator ?? new EmpiricalTtlCalibrator();
+    this.missAttributor = deps?.missAttributor ?? new CacheMissAttributor();
   }
 
   async evaluate(input: MonitorEvaluateInput): Promise<SessionMonitorState> {
@@ -101,8 +105,18 @@ export class MonitorActiveSessionUseCase {
       explicitTtlSec: input.explicitTtlSec,
     });
 
-    const remainingTtlSec = ttlWindow.remainingSecAt(cacheReport.lastLlmAtMs, nowMs);
-    const ttlHealth = ttlWindow.statusAt(cacheReport.lastLlmAtMs, nowMs);
+    const attributed = this.missAttributor.attribute(cacheReport.turns, {
+      effectiveTtlSec: ttlWindow.ttlSec,
+    });
+    const calibratedCacheReport: CacheEvaluationReport = {
+      ...cacheReport,
+      turns: attributed.turns,
+      recentTurns: attributed.turns.slice(-15),
+      missAttribution: attributed.summary,
+    };
+
+    const remainingTtlSec = ttlWindow.remainingSecAt(calibratedCacheReport.lastLlmAtMs, nowMs);
+    const ttlHealth = ttlWindow.statusAt(calibratedCacheReport.lastLlmAtMs, nowMs);
 
     const modifiedFileSet = new Set<string>();
     for (const evt of input.events) {
@@ -119,7 +133,7 @@ export class MonitorActiveSessionUseCase {
     return {
       session: input.session,
       composition,
-      cacheReport,
+      cacheReport: calibratedCacheReport,
       ttlWindow,
       remainingTtlSec,
       ttlHealth,

@@ -1,5 +1,9 @@
 import type { ContextComposition } from '../../domain/models/ContextComposition';
-import type { CacheKpiSummary, TurnMetric } from '../../domain/models/TurnMetric';
+import type {
+  CacheKpiSummary,
+  CacheMissAttributionSummary,
+  TurnMetric,
+} from '../../domain/models/TurnMetric';
 import type { AgyDartStatusSnapshot } from '../../domain/ports/McpConfigPort';
 import type { KeepaliveState } from '../../domain/services/KeepalivePolicy';
 import type { TtlConfidence, TtlHealthStatus, TtlSource } from '../../domain/value-objects/TtlWindow';
@@ -38,6 +42,7 @@ export interface SidebarViewModel {
   readonly kpi?: CacheKpiSummary;
   readonly composition?: ContextComposition;
   readonly recentTurns: readonly TurnMetric[];
+  readonly missAttribution?: CacheMissAttributionSummary;
   readonly keepalive: KeepaliveState & {
     readonly autoSendSupported: boolean;
     readonly transportLabel: string;

@@ -240,4 +240,81 @@ describe('Webview renderers', () => {
     expect(mcpHtml).toContain('44.0 KB');
     expect(mcpHtml).toContain('11.3k');
   });
+
+  it('renders 6-cause miss attribution row, drift breakdown, MISS tooltip attribution, and short-gap cold banner in turnStrip', () => {
+    const turns = [
+      {
+        turnIndex: 1,
+        timestampMs: 1000,
+        stepGapSec: null,
+        prevContextPct: 0,
+        contextPct: 20,
+        deltaCredit: 2.4,
+        totalMainCredit: 2.4,
+        outputChars: 200,
+        adjustedSlope: null,
+        verdict: 'COLD' as const,
+        reason: '首轮冷启动',
+        estimatedSavedCredit: 0,
+        refillWasteCredit: 0,
+        isCalibrationCandidate: false,
+      },
+      {
+        turnIndex: 2,
+        timestampMs: 38_000,
+        stepGapSec: 37,
+        prevContextPct: 20,
+        contextPct: 21,
+        deltaCredit: 2.5,
+        totalMainCredit: 4.9,
+        outputChars: 100,
+        adjustedSlope: 0.122,
+        slopePosition: 0.99,
+        verdict: 'MISS' as const,
+        reason: '冷重填斜率',
+        missCause: 'prefix_drift' as const,
+        driftState: 'full_cold' as const,
+        estimatedSavedCredit: 0,
+        refillWasteCredit: 1.75,
+        isCalibrationCandidate: true,
+      },
+    ];
+
+    const html = renderTurnStrip(turns, {
+      totalMisses: 2,
+      byCause: {
+        ttl_idle_expiry: 0,
+        compaction_or_truncation: 1,
+        model_switch: 0,
+        system_injection: 0,
+        multimodal_media: 0,
+        prefix_drift: 1,
+      },
+      driftBreakdown: {
+        fullCold: 1,
+        partialHit: 0,
+        unreported: 0,
+      },
+      shortGapCold: {
+        count: 1,
+        under60sCount: 1,
+        minGapSec: 37,
+        maxGapSec: 37,
+        shortGapHotCount: 2,
+        attribution: 'server_cliff_likely',
+      },
+    });
+
+    expect(html).toContain('失效归因：');
+    expect(html).toContain('TTL过期');
+    expect(html).toContain('压缩');
+    expect(html).toContain('切模型');
+    expect(html).toContain('系统注入');
+    expect(html).toContain('多模态');
+    expect(html).toContain('原因未定');
+    expect(html).toContain('全冷 1 / 部分命中 0 / 未上报 0');
+    expect(html).toContain('归因: 原因未定（全冷）');
+    expect(html).not.toContain('依据:');
+    expect(html).toContain('检测到 1 次短间隔（最短 37s）全冷未命中；短间隔轮次仍有热命中，疑似服务端缓存悬崖/路由抖动');
+  });
 });

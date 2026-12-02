@@ -60,5 +60,44 @@ describe('MonitorActiveSessionUseCase', () => {
 
     const persisted = await store.load('claude-opus-5.5');
     expect(persisted?.observations).toHaveLength(2);
+    expect(state.cacheReport.missAttribution.byCause.ttl_idle_expiry).toBe(1);
+  });
+
+  it('re-attributes cache misses using explicit or calibrated TTL window', async () => {
+    const store = new InMemoryCalibrationStore();
+    const useCase = new MonitorActiveSessionUseCase(store);
+    const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+    const session: SessionSummary = {
+      id: 'sess_ttl_reattrib',
+      workspaceHash: 'ws1',
+      title: '显式 TTL 归因测试',
+      modelId: 'claude-opus-5.5',
+      modelDisplay: 'Claude Opus 5.5',
+      workspacePaths: ['d:\\Work\\KiroContext'],
+      status: 'active',
+      createdAt: '2026-12-01T10:00:00.000Z',
+      lastModifiedAt: '2026-12-01T10:07:00.000Z',
+      sessionDir: 'd:/tmp/sess_2',
+    };
+
+    // 320s gap MISS: under default 300s it would be ttl_idle_expiry, but under explicit 600s it becomes prefix_drift!
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 2.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 16.0 },
+      { type: 'credit_split', timestampMs: t0 + 320_000, main: 4.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 320_005, usagePercentage: 16.0 },
+    ];
+
+    const state = await useCase.evaluate({
+      session,
+      events,
+      snapshotModifiedFiles: [],
+      explicitTtlSec: 600,
+      nowMs: t0 + 350_000,
+    });
+
+    expect(state.cacheReport.missAttribution.byCause.ttl_idle_expiry).toBe(0);
+    expect(state.cacheReport.missAttribution.byCause.prefix_drift).toBe(1);
+    expect(state.cacheReport.turns[1]?.missCause).toBe('prefix_drift');
   });
 });

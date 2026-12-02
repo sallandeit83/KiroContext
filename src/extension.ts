@@ -531,6 +531,7 @@ class KiroContextController implements vscode.Disposable {
       kpi: state.cacheReport.kpi,
       composition: state.composition,
       recentTurns: state.cacheReport.recentTurns,
+      missAttribution: state.cacheReport.missAttribution,
       keepalive: {
         ...kaSnap,
         promptText: this.settings.keepalivePromptText,

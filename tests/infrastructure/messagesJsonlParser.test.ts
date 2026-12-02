@@ -87,4 +87,73 @@ describe('MessagesJsonlParser', () => {
       expect(events[0].docs.every((d) => d.chars === 0)).toBe(true);
     }
   });
+
+  it('parses cache miss attribution signals: reasoningModelId, user/tool images, tombstone compaction, agent_note, and ContextualHookInvoked', () => {
+    const lines = [
+      JSON.stringify({
+        id: 'u-img',
+        timestamp: '2026-12-02T07:00:00.000Z',
+        payload: { type: 'user', content: 'look at screenshot', images: [{ url: 'data:image/png;base64,abc' }] },
+      }),
+      JSON.stringify({
+        id: 'a-model',
+        timestamp: '2026-12-02T07:00:05.000Z',
+        payload: { type: 'assistant', operationType: 'Reasoning', content: 'thinking', reasoningModelId: 'qdev::claude-sonnet-5.5' },
+      }),
+      JSON.stringify({
+        id: 'tr-img',
+        timestamp: '2026-12-02T07:00:08.000Z',
+        payload: {
+          type: 'tool_result',
+          toolCallId: 'tc-1',
+          content: JSON.stringify({ response: 'screenshot ok', imageBase64Urls: ['data:image/png;base64,xyz'] }),
+          success: true,
+        },
+      }),
+      JSON.stringify({
+        id: 'tomb-1',
+        timestamp: '2026-12-02T07:00:10.000Z',
+        payload: {
+          type: 'tombstone',
+          kind: 'summarization',
+          metadata: { truncatedMessageCount: 42 },
+        },
+      }),
+      JSON.stringify({
+        id: 'note-model',
+        timestamp: '2026-12-02T07:00:12.000Z',
+        payload: {
+          type: 'agent_note',
+          content: '<session_context>\nThe current model is Claude Opus 5.5.\n</session_context>',
+        },
+      }),
+      JSON.stringify({
+        id: 'note-revert',
+        timestamp: '2026-12-02T07:00:14.000Z',
+        payload: {
+          type: 'agent_note',
+          content: 'The user reverted 1 file change I made earlier.',
+        },
+      }),
+      JSON.stringify({
+        id: 'hook-1',
+        timestamp: '2026-12-02T07:00:16.000Z',
+        payload: {
+          type: 'ContextualHookInvoked',
+          name: '方案生成置信度提醒',
+        },
+      }),
+    ].join('\n');
+
+    const parser = new MessagesJsonlParser();
+    const events = [...parser.feedChunk(lines), ...parser.flush()];
+
+    expect(events[0]).toMatchObject({ type: 'user', hasImages: true });
+    expect(events[1]).toMatchObject({ type: 'assistant', reasoningModelId: 'claude-sonnet-5.5' });
+    expect(events[2]).toMatchObject({ type: 'tool_result', hasImages: true });
+    expect(events[3]).toMatchObject({ type: 'compaction', kind: 'summarization', truncatedMessageCount: 42 });
+    expect(events[4]).toMatchObject({ type: 'agent_note', modelName: 'Claude Opus 5.5', isSystemInjection: false });
+    expect(events[5]).toMatchObject({ type: 'agent_note', isSystemInjection: true });
+    expect(events[6]).toMatchObject({ type: 'hook_invoked', hookName: '方案生成置信度提醒' });
+  });
 });

@@ -84,6 +84,44 @@ function extractSteeringDocs(rawDocs: unknown): SteeringDocStats[] {
 const SAVINGS_MARKER_RE =
   /truncated|keptOutBytes|savedBytes|totalRawBytes|savingsPercent|tokensKeptOut|tokensSaved|omitted/i;
 
+const COMPACTION_KIND_RE = /summariz|truncat|compact/i;
+const AGENT_NOTE_MODEL_RE = /The current model is\s+([^\n<]+)/i;
+const SESSION_CONTEXT_TAG_RE = /<session_context>[\s\S]*?<\/session_context>/i;
+
+function normalizeReasoningModelId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return trimmed.replace(/^qdev::/i, '');
+}
+
+function hasToolResultImages(rawContent: string, payload: Record<string, unknown>): boolean {
+  const payloadImages = getOwn(payload, 'images');
+  if (Array.isArray(payloadImages) && payloadImages.length > 0) {
+    return true;
+  }
+  const trimmed = rawContent.trim();
+  if (!trimmed.startsWith('{') || !trimmed.includes('imageBase64Urls')) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (isRecord(parsed)) {
+      const urls = getOwn(parsed, 'imageBase64Urls');
+      if (Array.isArray(urls) && urls.length > 0) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore malformed JSON tool_result content
+  }
+  return false;
+}
+
 function unwrapMcpResponseText(rawContent: string): string {
   const trimmed = rawContent.trim();
   if (!trimmed.startsWith('{') || !trimmed.includes('"response"')) {
@@ -230,6 +268,8 @@ export class MessagesJsonlParser {
         const content = asString(getOwn(payload, 'content'));
         const docsRaw = getOwn(payload, 'documents');
         const docsText = Array.isArray(docsRaw) && docsRaw.length > 0 ? asString(docsRaw) : '';
+        const imagesRaw = getOwn(payload, 'images');
+        const hasImages = Array.isArray(imagesRaw) && imagesRaw.length > 0;
         const totalText = content + docsText;
         return {
           type: 'user',
@@ -237,6 +277,7 @@ export class MessagesJsonlParser {
           content,
           chars: totalText.length,
           cjkChars: countCjkChars(totalText),
+          ...(hasImages ? { hasImages: true } : {}),
         };
       }
       case 'assistant': {
@@ -244,6 +285,7 @@ export class MessagesJsonlParser {
         const opRaw = getOwn(payload, 'operationType');
         const operationType =
           opRaw === 'Reasoning' ? 'Reasoning' : opRaw === 'Say' ? 'Say' : 'Other';
+        const reasoningModelId = normalizeReasoningModelId(getOwn(payload, 'reasoningModelId'));
         return {
           type: 'assistant',
           timestampMs,
@@ -251,6 +293,7 @@ export class MessagesJsonlParser {
           content,
           chars: content.length,
           cjkChars: countCjkChars(content),
+          ...(reasoningModelId ? { reasoningModelId } : {}),
         };
       }
       case 'tool_call': {
@@ -291,6 +334,7 @@ export class MessagesJsonlParser {
         const content = asString(getOwn(payload, 'content'));
         const success = getOwn(payload, 'success') !== false;
         const resultSnippet = extractResultSnippet(content);
+        const hasImages = hasToolResultImages(content, payload);
         return {
           type: 'tool_result',
           timestampMs,
@@ -299,6 +343,48 @@ export class MessagesJsonlParser {
           cjkChars: countCjkChars(content),
           success,
           resultSnippet,
+          ...(hasImages ? { hasImages: true } : {}),
+        };
+      }
+      case 'tombstone': {
+        const kind = asString(getOwn(payload, 'kind'));
+        if (COMPACTION_KIND_RE.test(kind)) {
+          const meta = getOwn(payload, 'metadata');
+          const truncatedRaw = isRecord(meta) ? getOwn(meta, 'truncatedMessageCount') : undefined;
+          const truncatedMessageCount =
+            typeof truncatedRaw === 'number' && Number.isFinite(truncatedRaw)
+              ? Math.max(0, Math.floor(truncatedRaw))
+              : undefined;
+          return {
+            type: 'compaction',
+            timestampMs,
+            kind,
+            ...(truncatedMessageCount !== undefined ? { truncatedMessageCount } : {}),
+          };
+        }
+        return { type: 'other', timestampMs, rawType: `tombstone:${kind || 'unknown'}` };
+      }
+      case 'agent_note': {
+        const content = asString(getOwn(payload, 'content'));
+        const modelMatch = AGENT_NOTE_MODEL_RE.exec(content);
+        const modelName = modelMatch?.[1]?.trim().replace(/\.+$/, '').trim() || undefined;
+        const isPureSessionContext =
+          SESSION_CONTEXT_TAG_RE.test(content.trim()) &&
+          content.replace(SESSION_CONTEXT_TAG_RE, '').trim().length === 0;
+        const isSystemInjection = !(Boolean(modelName) && isPureSessionContext);
+        return {
+          type: 'agent_note',
+          timestampMs,
+          ...(modelName ? { modelName } : {}),
+          isSystemInjection,
+        };
+      }
+      case 'ContextualHookInvoked': {
+        const hookName = asString(getOwn(payload, 'name')) || undefined;
+        return {
+          type: 'hook_invoked',
+          timestampMs,
+          ...(hookName ? { hookName } : {}),
         };
       }
       case 'session_metadata': {

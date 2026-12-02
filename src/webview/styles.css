@@ -300,6 +300,50 @@ body {
 .kc-turn-miss { background: var(--kc-bad); }
 .kc-turn-cold { background: var(--kc-cold); }
 
+.kc-miss-causes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  font-size: 10.5px;
+  color: var(--kc-muted);
+  padding-top: 2px;
+}
+
+.kc-miss-cause-item {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.kc-miss-cause-item strong {
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+
+.kc-miss-cause-active {
+  color: var(--vscode-foreground);
+}
+
+.kc-miss-cause-active strong {
+  color: var(--kc-warn);
+}
+
+.kc-miss-drift-detail {
+  color: var(--kc-muted);
+  font-size: 10px;
+}
+
+.kc-short-gap-banner {
+  margin-top: 2px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(210, 153, 34, 0.42);
+  background: rgba(210, 153, 34, 0.11);
+  color: var(--kc-warn);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
 .kc-switch-wrap {
   display: inline-flex;
   align-items: center;

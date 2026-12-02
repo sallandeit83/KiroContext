@@ -1,5 +1,11 @@
 import type { ParsedSessionEvent } from '../models/SessionSnapshot';
-import type { CacheEvaluationReport, CacheVerdict, TurnMetric } from '../models/TurnMetric';
+import type {
+  CacheEvaluationReport,
+  CacheVerdict,
+  TurnMetric,
+  TurnStepSignals,
+} from '../models/TurnMetric';
+import { CacheMissAttributor } from './CacheMissAttributor';
 import { ModelPricingRegistry, type ModelPricingProfile } from './ModelPricingRegistry';
 
 interface RawLlmStep {
@@ -7,21 +13,39 @@ interface RawLlmStep {
   mainCredit: number;
   contextPct: number;
   outputChars: number;
+  reasoningModelId?: string;
+  noteModelName?: string;
+  hasCompaction: boolean;
+  hasMultimodalMedia: boolean;
+  hasSystemInjection: boolean;
+}
+
+export interface CacheEvaluateOptions {
+  readonly effectiveTtlSec?: number;
 }
 
 const PAIR_WINDOW_MS = 2500;
 
 export class CacheEstimator {
   private readonly registry: ModelPricingRegistry;
+  private readonly missAttributor: CacheMissAttributor;
 
-  constructor(registry?: ModelPricingRegistry) {
+  constructor(registry?: ModelPricingRegistry, missAttributor?: CacheMissAttributor) {
     this.registry = registry ?? new ModelPricingRegistry();
+    this.missAttributor = missAttributor ?? new CacheMissAttributor();
   }
 
-  evaluate(modelId: string, events: readonly ParsedSessionEvent[]): CacheEvaluationReport {
+  evaluate(
+    modelId: string,
+    events: readonly ParsedSessionEvent[],
+    options?: CacheEvaluateOptions,
+  ): CacheEvaluationReport {
     const profile = this.registry.resolve(modelId);
     const steps = this.extractLlmSteps(events);
-    const turns = this.classifySteps(steps, profile);
+    const rawTurns = this.classifySteps(steps, profile);
+    const effectiveTtlSec = options?.effectiveTtlSec ?? profile.defaultTtlSec;
+    const attributed = this.missAttributor.attribute(rawTurns, { effectiveTtlSec });
+    const turns = attributed.turns;
 
     let coldCount = 0;
     let hitCount = 0;
@@ -87,6 +111,7 @@ export class CacheEstimator {
           coldToWarmMultiplier,
         },
       },
+      missAttribution: attributed.summary,
       lastLlmAtMs: lastTurn ? lastTurn.timestampMs : null,
       latestContextPct: lastTurn ? lastTurn.contextPct : this.findLatestContextPct(events),
       contextWindowTokens: profile.contextWindowTokens,
@@ -111,6 +136,11 @@ export class CacheEstimator {
     let pendingUsage: { timestampMs: number; pct: number } | null = null;
     let lastKnownPct = 0;
     let lastMainCredit: number | null = null;
+    let pendingReasoningModelId: string | undefined;
+    let pendingNoteModelName: string | undefined;
+    let pendingCompaction = false;
+    let pendingMultimodalMedia = false;
+    let pendingSystemInjection = false;
 
     const flushStep = (timestampMs: number, mainCredit: number, contextPct: number) => {
       steps.push({
@@ -118,19 +148,73 @@ export class CacheEstimator {
         mainCredit,
         contextPct,
         outputChars: pendingOutputChars,
+        reasoningModelId: pendingReasoningModelId,
+        noteModelName: pendingNoteModelName,
+        hasCompaction: pendingCompaction,
+        hasMultimodalMedia: pendingMultimodalMedia,
+        hasSystemInjection: pendingSystemInjection,
       });
       pendingOutputChars = 0;
       pendingCredit = null;
       pendingUsage = null;
+      pendingReasoningModelId = undefined;
+      pendingNoteModelName = undefined;
+      pendingCompaction = false;
+      pendingMultimodalMedia = false;
+      pendingSystemInjection = false;
     };
 
     for (const event of events) {
+      const hasSeenStep = steps.length > 0 || pendingCredit !== null;
+
       if (event.type === 'assistant') {
         pendingOutputChars += event.chars;
+        if (event.reasoningModelId) {
+          pendingReasoningModelId = event.reasoningModelId;
+        }
         continue;
       }
       if (event.type === 'tool_call') {
         pendingOutputChars += event.argsChars;
+        continue;
+      }
+      if (event.type === 'user') {
+        if (hasSeenStep && event.hasImages) {
+          pendingMultimodalMedia = true;
+        }
+        continue;
+      }
+      if (event.type === 'tool_result') {
+        if (hasSeenStep && event.hasImages) {
+          pendingMultimodalMedia = true;
+        }
+        continue;
+      }
+      if (event.type === 'compaction') {
+        if (hasSeenStep) {
+          pendingCompaction = true;
+        }
+        continue;
+      }
+      if (event.type === 'steering_inclusion' || event.type === 'session_start') {
+        if (hasSeenStep) {
+          pendingSystemInjection = true;
+        }
+        continue;
+      }
+      if (event.type === 'hook_invoked') {
+        if (hasSeenStep) {
+          pendingSystemInjection = true;
+        }
+        continue;
+      }
+      if (event.type === 'agent_note') {
+        if (event.modelName) {
+          pendingNoteModelName = event.modelName;
+        }
+        if (hasSeenStep && event.isSystemInjection) {
+          pendingSystemInjection = true;
+        }
         continue;
       }
       if (event.type === 'credit_split') {
@@ -176,12 +260,38 @@ export class CacheEstimator {
 
   private classifySteps(steps: readonly RawLlmStep[], profile: ModelPricingProfile): TurnMetric[] {
     const turns: TurnMetric[] = [];
-    const slopeSpread = Math.max(1e-6, profile.wCold - profile.wWarm);
+    let activeReasoningModelId: string | undefined;
+    let activeNoteModelName: string | undefined;
 
     for (let i = 0; i < steps.length; i++) {
       const cur = steps[i]!;
       const prev = i > 0 ? steps[i - 1]! : null;
       const turnIndex = i + 1;
+
+      const prevReasoningModelId = activeReasoningModelId;
+      const prevNoteModelName = activeNoteModelName;
+      if (cur.reasoningModelId) {
+        activeReasoningModelId = cur.reasoningModelId;
+      }
+      if (cur.noteModelName) {
+        activeNoteModelName = cur.noteModelName;
+      }
+
+      const modelSwitched = Boolean(
+        (prevReasoningModelId &&
+          activeReasoningModelId &&
+          prevReasoningModelId !== activeReasoningModelId) ||
+          (!prevReasoningModelId &&
+            !activeReasoningModelId &&
+            prevNoteModelName &&
+            activeNoteModelName &&
+            prevNoteModelName !== activeNoteModelName),
+      );
+
+      const stepProfile = activeReasoningModelId
+        ? this.registry.resolve(activeReasoningModelId)
+        : profile;
+      const slopeSpread = Math.max(1e-6, stepProfile.wCold - stepProfile.wWarm);
 
       if (!prev || prev.contextPct <= 0) {
         turns.push({
@@ -194,8 +304,10 @@ export class CacheEstimator {
           totalMainCredit: cur.mainCredit,
           outputChars: cur.outputChars,
           adjustedSlope: null,
+          slopePosition: null,
           verdict: 'COLD',
           reason: '首轮冷启动',
+          stepModelId: activeReasoningModelId,
           estimatedSavedCredit: 0,
           refillWasteCredit: 0,
           isCalibrationCandidate: false,
@@ -207,6 +319,12 @@ export class CacheEstimator {
       const stepGapSec = Math.max(0, (cur.timestampMs - prev.timestampMs) / 1000);
       const prevPct = prev.contextPct;
       const curPct = cur.contextPct;
+      const signals: TurnStepSignals = {
+        modelSwitched,
+        hasCompaction: cur.hasCompaction || curPct < prevPct - 2,
+        hasMultimodalMedia: cur.hasMultimodalMedia,
+        hasSystemInjection: cur.hasSystemInjection,
+      };
 
       if (curPct < prevPct - 2) {
         const refillWasteCredit = Math.max(0, slopeSpread * Math.min(prevPct, curPct));
@@ -220,8 +338,11 @@ export class CacheEstimator {
           totalMainCredit: cur.mainCredit,
           outputChars: cur.outputChars,
           adjustedSlope: null,
+          slopePosition: null,
           verdict: 'MISS',
           reason: `上下文压缩/重置 (${prevPct.toFixed(1)}% → ${curPct.toFixed(1)}%)`,
+          stepModelId: activeReasoningModelId,
+          signals,
           estimatedSavedCredit: 0,
           refillWasteCredit,
           isCalibrationCandidate: false,
@@ -230,10 +351,10 @@ export class CacheEstimator {
       }
 
       const deltaPct = Math.max(0, curPct - prevPct);
-      const outputCost = profile.wOut * (cur.outputChars / 1000);
-      const deltaInputCost = profile.wDeltaPct * deltaPct;
+      const outputCost = stepProfile.wOut * (cur.outputChars / 1000);
+      const deltaInputCost = stepProfile.wDeltaPct * deltaPct;
       const adjustedSlope = (deltaCredit - outputCost - deltaInputCost) / prevPct;
-      const position = (adjustedSlope - profile.wWarm) / slopeSpread;
+      const position = (adjustedSlope - stepProfile.wWarm) / slopeSpread;
 
       let verdict: CacheVerdict;
       let reason: string;
@@ -251,13 +372,22 @@ export class CacheEstimator {
       } else {
         verdict = 'PARTIAL';
         reason = `灰区部分命中 ${adjustedSlope.toFixed(4)} cr/%`;
-        estimatedSavedCredit = Math.max(0, (profile.wCold - Math.max(profile.wWarm, adjustedSlope)) * prevPct);
+        estimatedSavedCredit = Math.max(
+          0,
+          (stepProfile.wCold - Math.max(stepProfile.wWarm, adjustedSlope)) * prevPct,
+        );
       }
 
       const outputDominant = deltaCredit <= 0 || outputCost >= 0.6 * deltaCredit;
+      const hasNonIdleCauseSignal =
+        signals.modelSwitched ||
+        signals.hasCompaction ||
+        signals.hasMultimodalMedia ||
+        signals.hasSystemInjection;
       const isCalibrationCandidate =
         prevPct >= 8 &&
         !outputDominant &&
+        !hasNonIdleCauseSignal &&
         stepGapSec > 0 &&
         stepGapSec <= 3600 &&
         (verdict === 'HIT' || verdict === 'MISS');
@@ -272,8 +402,11 @@ export class CacheEstimator {
         totalMainCredit: cur.mainCredit,
         outputChars: cur.outputChars,
         adjustedSlope: Number(adjustedSlope.toFixed(5)),
+        slopePosition: Number(position.toFixed(4)),
         verdict,
         reason,
+        stepModelId: activeReasoningModelId,
+        signals,
         estimatedSavedCredit,
         refillWasteCredit,
         isCalibrationCandidate,

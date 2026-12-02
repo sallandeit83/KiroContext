@@ -124,4 +124,58 @@ describe('CacheEstimator', () => {
     // TTL anchor must stay at real main step 2, NOT the trailing auxiliary event
     expect(report.lastLlmAtMs).toBe(t0 + 287_002);
   });
+
+  it('propagates inter-step miss attribution signals (model_switch, multimodal_media, system_injection, compaction) and excludes them from TTL calibration', () => {
+    const t0 = Date.parse('2026-12-02T08:00:00.000Z');
+    // opus-5.5: wWarm=0.0351, wCold=0.1226; prevPct=20% => cold delta ~ 2.45 cr
+    const events: ParsedSessionEvent[] = [
+      // Step 1 (COLD) on opus-5.5
+      { type: 'assistant', timestampMs: t0 - 1000, operationType: 'Reasoning', content: 'r1', chars: 2, cjkChars: 0, reasoningModelId: 'claude-opus-5.5' },
+      { type: 'credit_split', timestampMs: t0, main: 2.5, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 20.0 },
+
+      // Step 2 (MISS after 40s due to user image -> multimodal_media, NOT calibration candidate)
+      { type: 'user', timestampMs: t0 + 30_000, content: 'see pic', chars: 7, cjkChars: 0, hasImages: true },
+      { type: 'assistant', timestampMs: t0 + 39_000, operationType: 'Reasoning', content: 'r2', chars: 2, cjkChars: 0, reasoningModelId: 'claude-opus-5.5' },
+      { type: 'credit_split', timestampMs: t0 + 40_000, main: 5.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 40_005, usagePercentage: 20.5 },
+
+      // Step 3 (MISS after 50s due to mid-session steering_inclusion -> system_injection)
+      { type: 'steering_inclusion', timestampMs: t0 + 80_000, docs: [{ id: 'rule.md', chars: 200 }] },
+      { type: 'assistant', timestampMs: t0 + 89_000, operationType: 'Reasoning', content: 'r3', chars: 2, cjkChars: 0, reasoningModelId: 'claude-opus-5.5' },
+      { type: 'credit_split', timestampMs: t0 + 90_000, main: 7.55, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 90_005, usagePercentage: 21.0 },
+
+      // Step 4 (MISS after 30s due to model switch opus -> sonnet, sonnet wCold=0.0795 -> 21*0.0795=1.67 cr)
+      { type: 'assistant', timestampMs: t0 + 119_000, operationType: 'Reasoning', content: 'r4', chars: 2, cjkChars: 0, reasoningModelId: 'claude-sonnet-5.5' },
+      { type: 'credit_split', timestampMs: t0 + 120_000, main: 9.25, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 120_005, usagePercentage: 21.0 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns).toHaveLength(4);
+    expect(report.turns[1]?.verdict).toBe('MISS');
+    expect(report.turns[1]?.missCause).toBe('multimodal_media');
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
+
+    expect(report.turns[2]?.verdict).toBe('MISS');
+    expect(report.turns[2]?.missCause).toBe('system_injection');
+    expect(report.turns[2]?.isCalibrationCandidate).toBe(false);
+
+    expect(report.turns[3]?.verdict).toBe('MISS');
+    expect(report.turns[3]?.missCause).toBe('model_switch');
+    expect(report.turns[3]?.isCalibrationCandidate).toBe(false);
+
+    expect(report.missAttribution.totalMisses).toBe(3);
+    expect(report.missAttribution.byCause).toEqual({
+      ttl_idle_expiry: 0,
+      compaction_or_truncation: 0,
+      model_switch: 1,
+      system_injection: 1,
+      multimodal_media: 1,
+      prefix_drift: 0,
+    });
+  });
 });

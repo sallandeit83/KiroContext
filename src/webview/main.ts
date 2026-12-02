@@ -113,7 +113,7 @@ function render(): void {
     toastHtml,
     renderTtlCard(effectiveVm, liveRemainingSec),
     renderCompositionBar(effectiveVm.composition, effectiveVm.contextPct),
-    renderTurnStrip(effectiveVm.recentTurns),
+    renderTurnStrip(effectiveVm.recentTurns, effectiveVm.missAttribution),
     renderKeepaliveBar(effectiveVm),
     renderHandoffBox(effectiveVm, handoffUi),
     renderMcpBar(effectiveVm.mcpStatus),

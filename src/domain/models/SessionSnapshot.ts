@@ -37,6 +37,7 @@ export type ParsedSessionEvent =
       readonly content: string;
       readonly chars: number;
       readonly cjkChars: number;
+      readonly hasImages?: boolean;
     }
   | {
       readonly type: 'assistant';
@@ -45,6 +46,7 @@ export type ParsedSessionEvent =
       readonly content: string;
       readonly chars: number;
       readonly cjkChars: number;
+      readonly reasoningModelId?: string;
     }
   | {
       readonly type: 'tool_call';
@@ -65,6 +67,24 @@ export type ParsedSessionEvent =
       readonly cjkChars: number;
       readonly success: boolean;
       readonly resultSnippet?: string;
+      readonly hasImages?: boolean;
+    }
+  | {
+      readonly type: 'compaction';
+      readonly timestampMs: number;
+      readonly kind: string;
+      readonly truncatedMessageCount?: number;
+    }
+  | {
+      readonly type: 'agent_note';
+      readonly timestampMs: number;
+      readonly modelName?: string;
+      readonly isSystemInjection: boolean;
+    }
+  | {
+      readonly type: 'hook_invoked';
+      readonly timestampMs: number;
+      readonly hookName?: string;
     }
   | {
       readonly type: 'credit_split';

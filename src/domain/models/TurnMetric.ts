@@ -1,5 +1,55 @@
 export type CacheVerdict = 'COLD' | 'HIT' | 'PARTIAL' | 'MISS';
 
+export type CacheMissCause =
+  | 'ttl_idle_expiry'
+  | 'compaction_or_truncation'
+  | 'model_switch'
+  | 'system_injection'
+  | 'multimodal_media'
+  | 'prefix_drift';
+
+export type DriftReadState = 'full_cold' | 'partial_hit' | 'unreported';
+
+export type ShortGapColdAttribution = 'none' | 'server_cliff_likely' | 'unknown';
+
+export interface TurnStepSignals {
+  readonly modelSwitched: boolean;
+  readonly hasCompaction: boolean;
+  readonly hasMultimodalMedia: boolean;
+  readonly hasSystemInjection: boolean;
+}
+
+export interface CacheMissCauseCounts {
+  readonly ttl_idle_expiry: number;
+  readonly compaction_or_truncation: number;
+  readonly model_switch: number;
+  readonly system_injection: number;
+  readonly multimodal_media: number;
+  readonly prefix_drift: number;
+}
+
+export interface DriftBreakdown {
+  readonly fullCold: number;
+  readonly partialHit: number;
+  readonly unreported: number;
+}
+
+export interface ShortGapColdSummary {
+  readonly count: number;
+  readonly under60sCount: number;
+  readonly minGapSec: number | null;
+  readonly maxGapSec: number | null;
+  readonly shortGapHotCount: number;
+  readonly attribution: ShortGapColdAttribution;
+}
+
+export interface CacheMissAttributionSummary {
+  readonly totalMisses: number;
+  readonly byCause: CacheMissCauseCounts;
+  readonly driftBreakdown: DriftBreakdown;
+  readonly shortGapCold: ShortGapColdSummary;
+}
+
 export interface TurnMetric {
   readonly turnIndex: number;
   readonly timestampMs: number;
@@ -10,8 +60,13 @@ export interface TurnMetric {
   readonly totalMainCredit: number;
   readonly outputChars: number;
   readonly adjustedSlope: number | null;
+  readonly slopePosition?: number | null;
   readonly verdict: CacheVerdict;
   readonly reason: string;
+  readonly missCause?: CacheMissCause;
+  readonly driftState?: DriftReadState;
+  readonly stepModelId?: string;
+  readonly signals?: TurnStepSignals;
   readonly estimatedSavedCredit: number;
   readonly refillWasteCredit: number;
   readonly isCalibrationCandidate: boolean;
@@ -46,6 +101,7 @@ export interface CacheEvaluationReport {
   readonly turns: readonly TurnMetric[];
   readonly recentTurns: readonly TurnMetric[];
   readonly kpi: CacheKpiSummary;
+  readonly missAttribution: CacheMissAttributionSummary;
   readonly lastLlmAtMs: number | null;
   readonly latestContextPct: number;
   readonly contextWindowTokens: number;

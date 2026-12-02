@@ -255,7 +255,8 @@ npm run package          # @vscode/vsce package 生成 .vsix 安装包
 - [x] **P1.5** 切片 4：侧边栏 Webview（对标 `agy-dart` 视觉规范）+ Status Bar + Keepalive 开关与强提醒降级
 - [x] **P1.6** `vitest` + `typecheck` + `vsce package` 全绿并在本机 Kiro IDE 安装 `.vsix` 真机验收
 
-### Phase 2：自动续温传输、`Context-Care MCP` 深度联动与本地 Git 版本管理
+### Phase 2：自动续温传输、`Context-Care MCP` 深度联动、缓存未命中归因与本地 Git 版本管理
 - [x] **P2.1** 自动续温传输层（`KeepaliveCoordinator` 状态机 + 断路器 + 首选 `IdeCommandKeepaliveTransport` / 次选 `AcpKeepaliveTransport(v3 + .lease 保护)` / 兜底弹窗提醒，并启用 UI 中独立的「自动保活」开关）
 - [x] **P2.2** `Context-Care MCP` 联动升级：UI 展示名由 `agy-dart MCP` 改名为 **`Context-Care MCP`**（底层继续复用本机 `agy-dart` 插件目录，零侵入源码）；移除 Phase 1 临时文案 **`（只读检测）`** 与只读提示；实现备份式安全增量合并 `.kiro/settings/mcp.json`、生成独立 `.kiro/steering/context-care-routing.md`、MCP 热刷新/重连以及 `ToolSavingsAggregator` 工具过滤节省体量汇总（先完成 **T-04** 采样）
 - [x] **P2.3** 本地 Git 版本管理：初始化本地 `git` 仓库管理项目代码版本（**不设置远端仓库 remote**），在 Phase 2 全部功能开发、测试与真机验收完成后执行本地 `git commit` 提交
+- [x] **P2.4** 缓存未命中归因（对标 `agy-dart` 6 类归因 + 短间隔全冷未命中观察）：解析 Kiro 真实信号（`assistant.reasoningModelId` / `agent_note` 切模型、`tombstone` 摘要压缩、`user.images` / `tool_result.imageBase64Urls` 多模态、会话中 `steering_inclusion` / `session_start` / `ContextualHookInvoked` / 通知类 `agent_note` 系统注入），实现 `CacheMissAttributor` 6 类归因（`TTL过期` / `压缩` / `切模型` / `系统注入` / `多模态` / `原因未定` 含 `全冷 / 部分命中 / 未上报` 细分）及短间隔全冷未命中诊断提示条，并集成至「近 15 轮缓存命中」卡片
