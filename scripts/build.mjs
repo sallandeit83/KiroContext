@@ -1,10 +1,12 @@
 import { build } from 'esbuild';
-import { copyFile, mkdir } from 'node:fs/promises';
+import { copyFile, cp, mkdir, rm } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = resolve(rootDir, 'dist');
+const vendorMcpDir = resolve(rootDir, 'vendor', 'mcp');
+const distMcpDir = resolve(distDir, 'mcp');
 const isWatch = process.argv.includes('--watch');
 
 await mkdir(distDir, { recursive: true });
@@ -32,6 +34,11 @@ const webviewOptions = {
   minify: !isWatch,
 };
 
+async function syncBundledMcpAssets() {
+  await rm(distMcpDir, { recursive: true, force: true });
+  await cp(vendorMcpDir, distMcpDir, { recursive: true });
+}
+
 await Promise.all([
   build(extensionOptions),
   build(webviewOptions),
@@ -39,6 +46,7 @@ await Promise.all([
     resolve(rootDir, 'src/webview/styles.css'),
     resolve(distDir, 'webview.css'),
   ),
+  syncBundledMcpAssets(),
 ]);
 
-console.log('[KiroContext] Built dist/extension.js, dist/webview.js, dist/webview.css');
+console.log('[KiroContext] Built dist/extension.js, dist/webview.js, dist/webview.css, dist/mcp/**');

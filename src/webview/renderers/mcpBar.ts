@@ -20,7 +20,7 @@ export function renderMcpBar(mcp: AgyDartStatusSnapshot): string {
   const configBtnText = allConfigured ? '修复 / 刷新' : '一键配置';
   const configBtnTitle = mcp.pluginInstalled
     ? '先自动备份现有 mcp.json，再安全增量合并 fast / context 并生成独立 Steering 路由规则'
-    : `未检测到服务端脚本，请检查设置项 kiroContext.agyDartPath（当前：${mcp.pluginPath}）`;
+    : '未检测到 Context-Care MCP 服务端脚本，请在设置中配置 kiroContext.contextCarePath';
 
   const steeringTitle = mcp.steeringInstalled
     ? `打开独立路由规则文件：${mcp.steeringPath ?? '.kiro/steering/context-care-routing.md'}`
@@ -42,11 +42,23 @@ export function renderMcpBar(mcp: AgyDartStatusSnapshot): string {
     noteHtml = `<div class="kc-muted kc-mcp-note">点击「一键配置」自动备份后增量写入工作区 mcp.json 与独立 Steering 规则。</div>`;
   }
 
+  const versionLabel =
+    mcp.versions?.fast || mcp.versions?.context
+      ? `fast ${mcp.versions.fast ?? '?'} · ctx ${mcp.versions.context ?? '?'}`
+      : '';
+  const badgeText = !mcp.pluginInstalled
+    ? '未检测到服务端'
+    : mcp.runtimeSource === 'bundled'
+      ? versionLabel
+        ? `内置就绪 · ${versionLabel}`
+        : '内置就绪'
+      : '服务就绪';
+
   return `
 <section class="kc-card kc-mcp-card">
   <div class="kc-card-header">
     <span class="kc-title">Context-Care MCP</span>
-    <span class="kc-badge">${mcp.pluginInstalled ? '服务就绪' : '未检测到服务端'}</span>
+    <span class="kc-badge">${escapeHtml(badgeText)}</span>
   </div>
   <div class="kc-row kc-mcp-row">
     ${renderServerPill(mcp.fast)}

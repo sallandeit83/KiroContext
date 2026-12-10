@@ -126,6 +126,7 @@ class KiroContextController implements vscode.Disposable {
       new KiroMcpConfigAdapter({
         kiroHome: this.settings.kiroHome || undefined,
         pluginPath: this.settings.contextCarePath || undefined,
+        bundledMcpPath: join(this.context.extensionPath, 'dist', 'mcp'),
         commands: vscode.commands,
       }),
     );

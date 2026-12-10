@@ -1,0 +1,17 @@
+{
+  "bundleVersion": "fast-0.3.5+context-1.21.15",
+  "fast": {
+    "upstream": "https://github.com/INK-Q/agy-fast",
+    "version": "0.3.5",
+    "license": "MIT",
+    "entry": "fast/mcp-server.mjs",
+    "sha256": "28d62893b72c725c0f9fca6d037e22fffb934eae9041da7b9f2c980236760754"
+  },
+  "context": {
+    "upstream": "https://github.com/zou172866/Antigravity-agy-dart",
+    "version": "1.21.15",
+    "license": "MIT",
+    "entry": "context/server.js",
+    "fileCount": 41
+  }
+}

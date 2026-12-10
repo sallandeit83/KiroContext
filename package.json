@@ -2,7 +2,7 @@
   "name": "kiro-context",
   "displayName": "Kiro Context",
   "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "kiro-context-local",
   "license": "MIT",
   "engines": {
@@ -64,10 +64,10 @@
           "default": "",
           "description": "自定义 Kiro 数据目录路径（留空默认使用 ~/.kiro）"
         },
-        "kiroContext.agyDartPath": {
+        "kiroContext.contextCarePath": {
           "type": "string",
-          "default": "C:\\Users\\admin\\.gemini\\config\\plugins\\agy-dart",
-          "description": "本机 agy-dart 插件目录路径（Context-Care MCP 的 fast/context 服务端路径）"
+          "default": "",
+          "description": "可选：自定义 Context-Care MCP 服务端根目录路径（留空默认开箱使用插件内置 fast v0.3.5 + context v1.21.15）"
         },
         "kiroContext.coldHandoffMaxChars": {
           "type": "number",
@@ -85,10 +85,10 @@
         },
         "kiroContext.keepaliveMaxCount": {
           "type": "number",
-          "default": 3,
+          "default": 2,
           "minimum": 1,
           "maximum": 10,
-          "description": "单会话最大续温次数上限"
+          "description": "单会话最大续温次数上限（默认 2 次，贴近回本点）"
         },
         "kiroContext.explicitTtlSec": {
           "type": "number",
@@ -110,7 +110,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
-    "package": "node scripts/build.mjs && npx @vscode/vsce package --allow-missing-repository"
+    "package": "node scripts/build.mjs && npx @vscode/vsce package --allow-missing-repository --no-rewrite-relative-links"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

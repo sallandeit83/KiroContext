@@ -3,6 +3,7 @@ import type { ToolSavingsSummary } from '../../domain/ports/McpConfigPort';
 
 const FAST_TOOL_NAMES = new Set([
   'batch_search',
+  'quick_outline',
   'read_slices',
   'apply_edits',
   'run_checks',
@@ -20,6 +21,7 @@ const CONTEXT_TOOL_NAMES = new Set([
 ]);
 
 const TRUNCATED_SHOWED_RE = /showed\s+(\d+)\s+of\s+(\d+)\s+(bytes|chars)/gi;
+const TRUNCATED_FOLDED_RE = /folded\s+(\d+)(?:\s+middle)?\s+(bytes|chars)/gi;
 const TRUNCATED_GENERIC_RE = /\[truncated|\[process output omitted\]/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -84,10 +86,13 @@ function classifyServer(
   return null;
 }
 
-function parseContextStatsJson(snippet: string): {
+interface ParsedContextStats {
+  kind: 'cumulative' | 'perCall';
   savedBytes: number;
   tokensSaved: number;
-} | null {
+}
+
+function parseContextStatsJson(snippet: string): ParsedContextStats | null {
   const trimmed = snippet.trim();
   if (!trimmed.startsWith('{')) {
     return null;
@@ -110,7 +115,7 @@ function parseContextStatsJson(snippet: string): {
       typeof tokensRaw === 'number' && Number.isFinite(tokensRaw)
         ? Math.round(tokensRaw)
         : Math.round(keptOut / 4);
-    return { savedBytes: Math.round(keptOut), tokensSaved: tokens };
+    return { kind: 'cumulative', savedBytes: Math.round(keptOut), tokensSaved: tokens };
   }
 
   const rawBytes = getOwn(parsed, 'totalRawBytes');
@@ -123,12 +128,35 @@ function parseContextStatsJson(snippet: string): {
     rawBytes >= retBytes
   ) {
     const saved = Math.round(rawBytes - retBytes);
-    return { savedBytes: saved, tokensSaved: Math.round(saved / 4) };
+    return { kind: 'cumulative', savedBytes: saved, tokensSaved: Math.round(saved / 4) };
   }
 
-  // Case 2: ctx_resume nested format { stats: { savedBytes: "43.4 KB", tokensSaved: 11102 } }
+  // Case 2: ctx_stats / ctx_resume nested stats object
   const stats = getOwn(parsed, 'stats');
   if (isRecord(stats)) {
+    const nestedKeptOut = getOwn(stats, 'keptOutBytes');
+    if (typeof nestedKeptOut === 'number' && Number.isFinite(nestedKeptOut) && nestedKeptOut >= 0) {
+      const tokensRaw = getOwn(stats, 'tokensKeptOut');
+      const tokens =
+        typeof tokensRaw === 'number' && Number.isFinite(tokensRaw)
+          ? Math.round(tokensRaw)
+          : Math.round(nestedKeptOut / 4);
+      return { kind: 'cumulative', savedBytes: Math.round(nestedKeptOut), tokensSaved: tokens };
+    }
+
+    const nestedRaw = getOwn(stats, 'totalRawBytes');
+    const nestedRet = getOwn(stats, 'totalReturnedBytes');
+    if (
+      typeof nestedRaw === 'number' &&
+      typeof nestedRet === 'number' &&
+      Number.isFinite(nestedRaw) &&
+      Number.isFinite(nestedRet) &&
+      nestedRaw >= nestedRet
+    ) {
+      const saved = Math.round(nestedRaw - nestedRet);
+      return { kind: 'cumulative', savedBytes: saved, tokensSaved: Math.round(saved / 4) };
+    }
+
     const saved = parseHumanBytes(getOwn(stats, 'savedBytes'));
     const tokensRaw = getOwn(stats, 'tokensSaved');
     if (saved !== null) {
@@ -136,8 +164,22 @@ function parseContextStatsJson(snippet: string): {
         typeof tokensRaw === 'number' && Number.isFinite(tokensRaw)
           ? Math.round(tokensRaw)
           : Math.round(saved / 4);
-      return { savedBytes: saved, tokensSaved: tokens };
+      return { kind: 'cumulative', savedBytes: saved, tokensSaved: tokens };
     }
+  }
+
+  // Case 3: per-call ctx_execute format { rawBytes, returnedBytes }
+  const callRaw = getOwn(parsed, 'rawBytes');
+  const callRet = getOwn(parsed, 'returnedBytes');
+  if (
+    typeof callRaw === 'number' &&
+    typeof callRet === 'number' &&
+    Number.isFinite(callRaw) &&
+    Number.isFinite(callRet) &&
+    callRaw > callRet
+  ) {
+    const saved = Math.round(callRaw - callRet);
+    return { kind: 'perCall', savedBytes: saved, tokensSaved: Math.round(saved / 4) };
   }
 
   return null;
@@ -152,6 +194,7 @@ export class ToolSavingsAggregator {
     let fastSavedBytes = 0;
     let latestContextSavedBytes = 0;
     let latestContextTokensSaved = 0;
+    let perCallContextSavedBytes = 0;
 
     for (const ev of events) {
       if (ev.type === 'tool_call') {
@@ -169,7 +212,19 @@ export class ToolSavingsAggregator {
       }
 
       if (ev.type === 'tool_result') {
-        const kind = callKinds.get(ev.toolCallId);
+        let kind = callKinds.get(ev.toolCallId);
+        if (!kind && (ev.serverName || ev.actionType)) {
+          const fallbackKind = classifyServer(ev.actionType ?? '', ev.serverName);
+          if (fallbackKind) {
+            kind = fallbackKind;
+            callKinds.set(ev.toolCallId, fallbackKind);
+            if (fallbackKind === 'fast') {
+              fastCalls += 1;
+            } else {
+              contextCalls += 1;
+            }
+          }
+        }
         if (!kind || !ev.resultSnippet) {
           continue;
         }
@@ -177,8 +232,13 @@ export class ToolSavingsAggregator {
         if (kind === 'context') {
           const stats = parseContextStatsJson(ev.resultSnippet);
           if (stats) {
-            latestContextSavedBytes = stats.savedBytes;
-            latestContextTokensSaved = stats.tokensSaved;
+            if (stats.kind === 'cumulative') {
+              latestContextSavedBytes = stats.savedBytes;
+              latestContextTokensSaved = stats.tokensSaved;
+            } else {
+              perCallContextSavedBytes += stats.savedBytes;
+              truncatedCalls += 1;
+            }
             continue;
           }
         }
@@ -196,6 +256,15 @@ export class ToolSavingsAggregator {
           }
         }
 
+        TRUNCATED_FOLDED_RE.lastIndex = 0;
+        while ((match = TRUNCATED_FOLDED_RE.exec(ev.resultSnippet)) !== null) {
+          const folded = Number(match[1]);
+          if (Number.isFinite(folded) && folded > 0) {
+            callSaved += folded;
+            matchedExplicit = true;
+          }
+        }
+
         if (matchedExplicit) {
           truncatedCalls += 1;
           fastSavedBytes += callSaved;
@@ -205,8 +274,13 @@ export class ToolSavingsAggregator {
       }
     }
 
-    const savedBytes = fastSavedBytes + latestContextSavedBytes;
-    const estimatedSavedTokens = Math.round(fastSavedBytes / 4) + latestContextTokensSaved;
+    const contextSavedBytes = Math.max(latestContextSavedBytes, perCallContextSavedBytes);
+    const contextTokensSaved =
+      latestContextSavedBytes >= perCallContextSavedBytes && latestContextSavedBytes > 0
+        ? latestContextTokensSaved
+        : Math.round(perCallContextSavedBytes / 4);
+    const savedBytes = fastSavedBytes + contextSavedBytes;
+    const estimatedSavedTokens = Math.round(fastSavedBytes / 4) + contextTokensSaved;
 
     return {
       fastCalls,

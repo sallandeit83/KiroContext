@@ -5,9 +5,12 @@ import type {
   AgyDartStatusSnapshot,
   McpConfigPort,
   McpConfigureResult,
+  McpRuntimeSource,
+  McpRuntimeVersions,
   McpServerStatus,
 } from '../../domain/ports/McpConfigPort';
 import type { VsCodeCommandsLike } from '../keepalive/IdeCommandKeepaliveTransport';
+import { BundledMcpRuntimeSyncer, readMcpManifestVersions } from './BundledMcpRuntimeSyncer';
 
 export const KIRO_MCP_REFRESH_COMMAND = 'kiroAgent.views.mcpServerStatus.refresh';
 export const KIRO_MCP_RECONNECT_COMMAND = 'kiroAgent.mcp.reconnectServer';
@@ -15,29 +18,74 @@ export const KIRO_MCP_RECONNECT_COMMAND = 'kiroAgent.mcp.reconnectServer';
 export interface KiroMcpConfigAdapterOptions {
   readonly kiroHome?: string;
   readonly pluginPath?: string;
+  readonly bundledMcpPath?: string;
+  readonly managedMcpPath?: string;
   readonly commands?: VsCodeCommandsLike;
 }
 
-const DEFAULT_AGY_DART_PATH = 'C:\\Users\\admin\\.gemini\\config\\plugins\\agy-dart';
+const DEFAULT_CONTEXT_CARE_PATH = join(homedir(), '.gemini', 'config', 'plugins', 'agy-dart');
+
+const DEFAULT_FAST_AUTO_APPROVE = [
+  'batch_search',
+  'quick_outline',
+  'read_slices',
+  'apply_edits',
+  'run_checks',
+] as const;
+
+const DEFAULT_CONTEXT_AUTO_APPROVE = [
+  'ctx_execute',
+  'ctx_index',
+  'ctx_search',
+  'ctx_batch',
+  'ctx_stats',
+  'ctx_doctor',
+  'ctx_resume',
+  'ctx_purge',
+] as const;
 
 const AGY_DART_STEERING_CONTENT = `---
 inclusion: always
 ---
 
-# Context-Care MCP 路由规范
+# Context-Care MCP 高优先级路由规范（MANDATORY）
 
-本工作区已启用 \`fast\` 与 \`context\` 两个轻量上下文优化 MCP，遵循以下路由规则以降低上下文膨胀并保持提示词缓存稳定：
+本工作区已启用 \`fast\` 与 \`context\` 两个上下文优化 MCP。**在执行检索、批量读改、并发检查或解析大文件/大输出前，必须优先路由到 \`fast\` / \`context\`**，减少模型往返轮次并阻断大体积数据污染上下文：
 
-- **批量搜索 / 切片读取 / 多文件编辑 / 短时检查**（\`fast\`，必传 \`cwd\`）：
-  - 2 次及以上搜索优先使用 \`batch_search\`；
-  - 大文件先用 \`read_slices({ outlines })\` 或精确 \`lineRanges\` 按需读取，避免整文件倾倒；
-  - 多处编辑优先用 \`apply_edits\` 并附带短 \`verify\`；
-  - 独立短检查（测试、typecheck、构建）用 \`run_checks\` 并发执行。
-- **超长日志 / JSON / 文档过滤**（\`context\`）：
-  - 输出超过 16 KB 的日志、JSON、CSV 或接口返回，优先用 \`ctx_execute\` 在沙盒内过滤，仅返回关键结论；
-  - 长文档或规范检索优先用 \`ctx_index\` + \`ctx_search\`。
+## 0. Kiro 懒加载前置要求（不可跳过）
+- 若当前工具列表尚未展开 \`fast\` 或 \`context\` 工具，**必须先调用 \`load_resource\` 加载**（例如 \`tool::fast::batch_search\`、\`tool::fast::quick_outline\`、\`tool::fast::read_slices\`、\`tool::fast::apply_edits\`、\`tool::fast::run_checks\`、\`tool::context::ctx_execute\`、\`tool::context::ctx_index\`、\`tool::context::ctx_search\`），**禁止**因为工具懒加载未展开就直接退回串行 \`execute_pwsh\` / \`grep_search\` / \`read_file\`。
+
+## 1. \`context\` MCP（大文件 / 表格 / 大输出强制优先）
+- **适用对象**：日志、JSON、CSV、**\`xlsx\` / Excel 表格**、大 SQL 查询结果、接口返回、长文档。
+- **强制规则**：
+  - 任何文件解析、命令执行或查询输出预计 **> 16 KB** 时，**禁止**直接用 \`execute_pwsh\` 将原始全量文本打印到标准输出进入上下文；**必须优先通过 \`ctx_execute\`**（先 \`load_resource("tool::context::ctx_execute")\`）在沙盒内完成解析、聚合与过滤（单次返回上限 ~8 KB；脚本内优先过滤或折叠长参数/重复字段再输出，避免原样全文打印触发截断后反复分页；若依赖工作区 \`node_modules\`，在脚本内显式指定 \`cwd\` 或通过 \`createRequire\` 引入）。
+  - 长文档、规范、大文本多次检索时，优先用 \`ctx_index\` + \`ctx_search\` 按需取片段，原始全文不入上下文。
+
+## 2. \`fast\` MCP（批量检索 / 大纲骨架 / 切片读取 / 多点编辑 / 并发检查优先，必传 \`cwd\`）
+- **搜索**：仅 1 个极简搜索可用原生 \`grep_search\` / \`file_search\`；只要需要 **≥2 个独立搜索**（或混合 \`text\`/\`regex\`/\`symbol\`/\`related\`/\`glob\`/\`git\`），**必须合并为单次 \`batch_search\`**（\`symbol\` 定义优先、\`related\` 查 import/测试/共变文件、\`enclosing: true\` 展开外层函数/类；默认已过滤 lockfile/\`*.min.*\`/\`*.map\`；大仓务必带 \`path\` 或 \`glob\` 收缩范围；若窄条件 0 命中，下一步直接放宽模式或改用 \`files_with_matches\`，禁止连续窄条件试错）。
+- **大纲与读文件**：单文件小范围按行读取可用原生 \`read_file\`；探索未知大文件（>800 行）或 **≥3 个文件结构** 时优先用 \`quick_outline\`（\`mode: "skeleton"\` 仅看签名骨架不带实现体，大幅省 token）；需读取指定函数/类实现体或多段切片时用 \`read_slices\` 的 \`symbols\`（如 \`"path::Cls.method"\`）或精确 \`lineRanges\`，禁止整文件倾倒。
+- **编辑文件**：单文件单处小改或需行级 Diff 审阅时用原生 \`str_replace\` / \`fs_write\`；**同一轮需修改 ≥2 个文件，或同文件 ≥2 处且改后需跑短检查（<30s）** 时，优先合并为 1 次 \`apply_edits\`（可附短 \`verify\`）。
+- **并发检查**：**≥2 个独立短检查**（测试、typecheck、构建，<60s）优先用 \`run_checks\` 并发执行（支持 \`failFast: true\` 遇错即停，默认 \`CI=1\` 防 watch 卡死）。
+
+## 3. 失败逃生与安全边界
+- **失败逃生条款**：若 \`fast\` / \`context\` 工具出现 \`target\` 匹配失败、参数转义报错或 MCP 异常，**最多重试 1 次**，未解决则立即回退原生 \`str_replace\` / \`fs_write\` / \`execute_pwsh\` 完成任务，禁止反复重试导致死循环。
 - **安全边界**：本文件独立维护，不覆盖工作区原有的 \`AGENTS.md\` 或其他 Steering 规则。
 `;
+
+function mergeAutoApprove(existing: unknown, defaults: readonly string[]): string[] {
+  const merged = new Set<string>();
+  if (Array.isArray(existing)) {
+    for (const item of existing) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        merged.add(item);
+      }
+    }
+  }
+  for (const item of defaults) {
+    merged.add(item);
+  }
+  return [...merged];
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -87,12 +135,18 @@ function formatBackupTimestamp(now: Date): string {
 
 export class KiroMcpConfigAdapter implements McpConfigPort {
   private readonly kiroHome: string;
-  private readonly pluginPath: string;
+  private readonly customPluginPath: string;
+  private readonly bundledMcpPath: string;
+  private readonly managedMcpPath: string;
   private readonly commands?: VsCodeCommandsLike;
+  private readonly runtimeSyncer = new BundledMcpRuntimeSyncer();
 
   constructor(options: KiroMcpConfigAdapterOptions = {}) {
     this.kiroHome = options.kiroHome?.trim() ? options.kiroHome.trim() : join(homedir(), '.kiro');
-    this.pluginPath = options.pluginPath?.trim() || DEFAULT_AGY_DART_PATH;
+    this.customPluginPath = options.pluginPath?.trim() ?? '';
+    this.bundledMcpPath = options.bundledMcpPath?.trim() ?? '';
+    this.managedMcpPath =
+      options.managedMcpPath?.trim() || join(this.kiroHome, 'kiro-context-mcp');
     this.commands = options.commands;
   }
 
@@ -100,10 +154,68 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
     return join(workspacePath, '.kiro', 'steering', 'context-care-routing.md');
   }
 
+  private async resolveRuntime(): Promise<{
+    runtimeDir: string;
+    installed: boolean;
+    source: McpRuntimeSource;
+    versions?: McpRuntimeVersions;
+  }> {
+    if (this.customPluginPath) {
+      const [fastOk, ctxOk, versions] = await Promise.all([
+        exists(join(this.customPluginPath, 'fast', 'mcp-server.mjs')),
+        exists(join(this.customPluginPath, 'context', 'server.js')),
+        readMcpManifestVersions(this.customPluginPath),
+      ]);
+      return {
+        runtimeDir: this.customPluginPath,
+        installed: fastOk && ctxOk,
+        source: 'custom',
+        versions,
+      };
+    }
+
+    if (this.bundledMcpPath) {
+      const syncRes = await this.runtimeSyncer.sync(this.bundledMcpPath, this.managedMcpPath);
+      if (syncRes.ok) {
+        return {
+          runtimeDir: syncRes.runtimeDir,
+          installed: true,
+          source: 'bundled',
+          versions: syncRes.versions,
+        };
+      }
+      // Fallback directly to extension bundled dir if managed sync encountered a permission error
+      const [bundledFastOk, bundledCtxOk, bundledVersions] = await Promise.all([
+        exists(join(this.bundledMcpPath, 'fast', 'mcp-server.mjs')),
+        exists(join(this.bundledMcpPath, 'context', 'server.js')),
+        readMcpManifestVersions(this.bundledMcpPath),
+      ]);
+      if (bundledFastOk && bundledCtxOk) {
+        return {
+          runtimeDir: this.bundledMcpPath,
+          installed: true,
+          source: 'bundled',
+          versions: bundledVersions,
+        };
+      }
+    }
+
+    const [fastOk, ctxOk, versions] = await Promise.all([
+      exists(join(DEFAULT_CONTEXT_CARE_PATH, 'fast', 'mcp-server.mjs')),
+      exists(join(DEFAULT_CONTEXT_CARE_PATH, 'context', 'server.js')),
+      readMcpManifestVersions(DEFAULT_CONTEXT_CARE_PATH),
+    ]);
+    return {
+      runtimeDir: DEFAULT_CONTEXT_CARE_PATH,
+      installed: fastOk && ctxOk,
+      source: 'external',
+      versions,
+    };
+  }
+
   async detect(workspacePaths: readonly string[]): Promise<AgyDartStatusSnapshot> {
-    const [fastScriptOk, ctxScriptOk, userServers] = await Promise.all([
-      exists(join(this.pluginPath, 'fast', 'mcp-server.mjs')),
-      exists(join(this.pluginPath, 'context', 'server.js')),
+    const [runtime, userServers] = await Promise.all([
+      this.resolveRuntime(),
       readMcpServers(join(this.kiroHome, 'settings', 'mcp.json')),
     ]);
 
@@ -147,8 +259,10 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
     };
 
     return {
-      pluginPath: this.pluginPath,
-      pluginInstalled: fastScriptOk && ctxScriptOk,
+      pluginPath: runtime.runtimeDir,
+      pluginInstalled: runtime.installed,
+      runtimeSource: runtime.source,
+      versions: runtime.versions,
       fast: resolveServer('fast'),
       context: resolveServer('context'),
       steeringInstalled,
@@ -158,17 +272,17 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
 
   async configureWorkspace(workspacePath: string): Promise<McpConfigureResult> {
     const configPath = join(workspacePath, '.kiro', 'settings', 'mcp.json');
-    const fastScript = join(this.pluginPath, 'fast', 'mcp-server.mjs');
-    const ctxScript = join(this.pluginPath, 'context', 'server.js');
+    const runtime = await this.resolveRuntime();
+    const fastScript = join(runtime.runtimeDir, 'fast', 'mcp-server.mjs');
+    const ctxScript = join(runtime.runtimeDir, 'context', 'server.js');
 
-    const [fastOk, ctxOk] = await Promise.all([exists(fastScript), exists(ctxScript)]);
-    if (!fastOk || !ctxOk) {
+    if (!runtime.installed) {
       return {
         ok: false,
         configPath,
         reconnectedServers: [],
         refreshedView: false,
-        message: `未检测到完整的 Context-Care MCP 服务端脚本（请检查设置项 kiroContext.agyDartPath：${this.pluginPath}）`,
+        message: `未检测到完整的 Context-Care MCP 服务端脚本（请检查设置项 kiroContext.contextCarePath：${runtime.runtimeDir}）`,
       };
     }
 
@@ -230,13 +344,24 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
       command: 'node',
       args: [fastScript],
       disabled: false,
+      autoApprove: mergeAutoApprove(getOwn(existingFast, 'autoApprove'), DEFAULT_FAST_AUTO_APPROVE),
     };
+
+    const existingCtxEnvRaw = getOwn(existingCtx, 'env');
+    const existingCtxEnv: Record<string, unknown> = isRecord(existingCtxEnvRaw)
+      ? { ...existingCtxEnvRaw }
+      : {};
 
     servers[ctxKey] = {
       ...existingCtx,
       command: 'node',
       args: [ctxScript],
+      env: {
+        ...existingCtxEnv,
+        AGY_DART_WORKSPACE: workspacePath,
+      },
       disabled: false,
+      autoApprove: mergeAutoApprove(getOwn(existingCtx, 'autoApprove'), DEFAULT_CONTEXT_AUTO_APPROVE),
     };
 
     rootObj.mcpServers = servers;
@@ -322,7 +447,11 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
       const argsStr = Array.isArray(args) ? args.join(' ') : '';
       if (
         (target === 'fast' && argsStr.includes('mcp-server.mjs')) ||
-        (target === 'context' && argsStr.includes('agy-dart') && argsStr.includes('server.js'))
+        (target === 'context' &&
+          argsStr.includes('server.js') &&
+          (argsStr.includes('agy-dart') ||
+            argsStr.includes('kiro-context') ||
+            /[\\/]context[\\/]server\.js/i.test(argsStr)))
       ) {
         return { key, entry };
       }

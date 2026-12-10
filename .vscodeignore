@@ -1,12 +1,17 @@
 .vscode/**
 .vscode-test/**
+.agents/**
+ppt/**
+projects/**
 src/**
 tests/**
 scripts/**
+vendor/**
 tsconfig.json
 vitest.config.ts
 AGENTS.md
 *.vsix
+*.zip
 *.ts
 **/*.map
 node_modules/**

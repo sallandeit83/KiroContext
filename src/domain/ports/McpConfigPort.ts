@@ -16,9 +16,18 @@ export interface ToolSavingsSummary {
   readonly estimatedSavedTokens: number;
 }
 
+export type McpRuntimeSource = 'bundled' | 'custom' | 'external';
+
+export interface McpRuntimeVersions {
+  readonly fast?: string;
+  readonly context?: string;
+}
+
 export interface AgyDartStatusSnapshot {
   readonly pluginPath: string;
   readonly pluginInstalled: boolean;
+  readonly runtimeSource?: McpRuntimeSource;
+  readonly versions?: McpRuntimeVersions;
   readonly fast: McpServerStatus;
   readonly context: McpServerStatus;
   readonly steeringInstalled?: boolean;
