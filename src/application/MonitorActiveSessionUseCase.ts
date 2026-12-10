@@ -12,6 +12,7 @@ import {
   EmpiricalTtlCalibrator,
   type TtlObservation,
 } from '../domain/services/EmpiricalTtlCalibrator';
+import { filterModifiedCodeFiles } from '../domain/services/ModifiedFileFilter';
 import { ContextUsage } from '../domain/value-objects/ContextUsage';
 import type { TtlHealthStatus, TtlWindow } from '../domain/value-objects/TtlWindow';
 
@@ -65,9 +66,16 @@ export class MonitorActiveSessionUseCase {
       contextUsage.percentage > 0
         ? contextUsage.estimatedTokens(cacheReport.contextWindowTokens)
         : undefined;
+    const firstStepTokens =
+      cacheReport.firstContextPct > 0
+        ? ContextUsage.create(cacheReport.firstContextPct).estimatedTokens(
+            cacheReport.contextWindowTokens,
+          )
+        : undefined;
 
     const composition = this.compositionAnalyzer.analyze(input.events, {
       anchoredTotalTokens: anchoredTokens,
+      firstStepContextTokens: firstStepTokens,
       externalFixedPrompts: input.externalFixedPrompts,
     });
 
@@ -115,13 +123,23 @@ export class MonitorActiveSessionUseCase {
       missAttribution: attributed.summary,
     };
 
-    const remainingTtlSec = ttlWindow.remainingSecAt(calibratedCacheReport.lastLlmAtMs, nowMs);
-    const ttlHealth = ttlWindow.statusAt(calibratedCacheReport.lastLlmAtMs, nowMs);
+    const ttlAnchorMs = calibratedCacheReport.llmActivity.effectiveLastLlmAtMs;
+    const remainingTtlSec = ttlWindow.remainingSecAt(ttlAnchorMs, nowMs);
+    const ttlHealth = ttlWindow.statusAt(ttlAnchorMs, nowMs);
 
     const modifiedFileSet = new Set<string>();
     for (const evt of input.events) {
-      if (evt.type === 'tool_call' && evt.editedFilePath) {
-        modifiedFileSet.add(evt.editedFilePath.replace(/\\/g, '/'));
+      if (evt.type === 'tool_call') {
+        if (evt.editedFilePath) {
+          modifiedFileSet.add(evt.editedFilePath.replace(/\\/g, '/'));
+        }
+        if (evt.editedFilePaths) {
+          for (const p of evt.editedFilePaths) {
+            if (p.trim()) {
+              modifiedFileSet.add(p.replace(/\\/g, '/'));
+            }
+          }
+        }
       }
     }
     for (const file of input.snapshotModifiedFiles) {
@@ -137,7 +155,7 @@ export class MonitorActiveSessionUseCase {
       ttlWindow,
       remainingTtlSec,
       ttlHealth,
-      modifiedFiles: [...modifiedFileSet].sort(),
+      modifiedFiles: filterModifiedCodeFiles([...modifiedFileSet]).sort(),
       lastUpdatedAtMs: nowMs,
     };
   }

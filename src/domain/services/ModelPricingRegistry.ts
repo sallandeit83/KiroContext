@@ -15,7 +15,7 @@ const EXACT_PROFILES: Record<string, ModelPricingProfile> = {
     wWarm: 0.0351,
     wCold: 0.1226,
     wOut: 0.1,
-    wDeltaPct: 0.1226,
+    wDeltaPct: 0.38,
     defaultTtlSec: 300,
     contextWindowTokens: 1_000_000,
     calibrated: true,
@@ -25,7 +25,7 @@ const EXACT_PROFILES: Record<string, ModelPricingProfile> = {
     wWarm: 0.022,
     wCold: 0.0795,
     wOut: 0.083,
-    wDeltaPct: 0.0795,
+    wDeltaPct: 0.22,
     defaultTtlSec: 300,
     contextWindowTokens: 1_000_000,
     calibrated: true,
@@ -37,7 +37,7 @@ const GENERIC_FALLBACK: ModelPricingProfile = {
   wWarm: 0.028,
   wCold: 0.1,
   wOut: 0.09,
-  wDeltaPct: 0.1,
+  wDeltaPct: 0.28,
   defaultTtlSec: 300,
   contextWindowTokens: 200_000,
   calibrated: false,
@@ -45,7 +45,7 @@ const GENERIC_FALLBACK: ModelPricingProfile = {
 
 export class ModelPricingRegistry {
   resolve(modelId: string): ModelPricingProfile {
-    const normalized = modelId.trim().toLowerCase();
+    const normalized = modelId.trim().toLowerCase().replace(/^qdev::/, '');
     if (Object.hasOwn(EXACT_PROFILES, normalized)) {
       return EXACT_PROFILES[normalized]!;
     }

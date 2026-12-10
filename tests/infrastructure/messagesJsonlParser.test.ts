@@ -156,4 +156,85 @@ describe('MessagesJsonlParser', () => {
     expect(events[5]).toMatchObject({ type: 'agent_note', isSystemInjection: true });
     expect(events[6]).toMatchObject({ type: 'hook_invoked', hookName: '方案生成置信度提醒' });
   });
+
+  it('parses turn_start, turn_end, and session_event lifecycle events', () => {
+    const lines = [
+      JSON.stringify({
+        id: 'ts-1',
+        timestamp: '2026-12-03T05:56:10.225Z',
+        payload: { type: 'turn_start', executionId: 'exec-1', turnId: 'turn-1' },
+      }),
+      JSON.stringify({
+        id: 'se-1',
+        timestamp: '2026-12-03T06:00:27.803Z',
+        payload: { type: 'session_event', category: 'session_pause' },
+      }),
+      JSON.stringify({
+        id: 'te-1',
+        timestamp: '2026-12-03T06:00:27.755Z',
+        payload: { type: 'turn_end', stopReason: 'end_turn', executionId: 'exec-1' },
+      }),
+    ].join('\n');
+
+    const parser = new MessagesJsonlParser();
+    const events = [...parser.feedChunk(lines), ...parser.flush()];
+
+    expect(events[0]).toMatchObject({ type: 'turn_start' });
+    expect(events[1]).toMatchObject({ type: 'session_event', category: 'session_pause' });
+    expect(events[2]).toMatchObject({ type: 'turn_end', stopReason: 'end_turn' });
+  });
+
+  it('extracts editedFilePaths from fast apply_edits (both direct and proxy calls) while ignoring dryRun', () => {
+    const lines = [
+      JSON.stringify({
+        id: 'ae-proxy',
+        timestamp: '2026-12-04T06:00:00.000Z',
+        payload: {
+          type: 'tool_call',
+          toolCallId: 'tc-ae-1',
+          toolName: 'tool_call',
+          args: {
+            tool_id: 'tool::fast::apply_edits',
+            arguments: {
+              cwd: 'd:\\Work\\KiroContext',
+              edits: [
+                { path: 'src/a.ts', hunks: [{ target: 'a', replacement: 'b' }] },
+                { path: 'src\\b.ts', create: 'export const x = 1;' },
+              ],
+            },
+          },
+        },
+      }),
+      JSON.stringify({
+        id: 'ae-direct-dryrun',
+        timestamp: '2026-12-04T06:00:05.000Z',
+        payload: {
+          type: 'tool_call',
+          toolCallId: 'tc-ae-2',
+          toolName: 'mcp_fast_apply_edits',
+          args: {
+            dryRun: true,
+            edits: [{ path: 'src/should-not-count.ts', hunks: [{ target: 'x', replacement: 'y' }] }],
+          },
+        },
+      }),
+    ].join('\n');
+
+    const parser = new MessagesJsonlParser();
+    const events = [...parser.feedChunk(lines), ...parser.flush()];
+
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      type: 'tool_call',
+      toolName: 'mcp_fast_apply_edits',
+      editedFilePaths: ['src/a.ts', 'src\\b.ts'],
+    });
+    expect(events[1]).toMatchObject({
+      type: 'tool_call',
+      toolName: 'mcp_fast_apply_edits',
+    });
+    if (events[1]?.type === 'tool_call') {
+      expect(events[1].editedFilePaths).toBeUndefined();
+    }
+  });
 });

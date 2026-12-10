@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CacheEstimator } from '../../src/domain/services/CacheEstimator';
+import { resolveLiveActivityPhase } from '../../src/domain/models/TurnMetric';
 import type { ParsedSessionEvent } from '../../src/domain/models/SessionSnapshot';
 
 describe('CacheEstimator', () => {
@@ -177,5 +178,140 @@ describe('CacheEstimator', () => {
       multimodal_media: 1,
       prefix_drift: 0,
     });
+  });
+
+  it('tracks live llm_streaming and tool_running phases and advances effectiveLastLlmAtMs ahead of delayed creditSplit', () => {
+    const t0 = Date.parse('2026-12-03T05:52:17.911Z');
+    const estimator = new CacheEstimator();
+
+    // 1. After Turn 21 finishes with turn_end -> idle
+    const settledEvents: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 14.26, delegated: 0, auxiliary: 0.006 },
+      { type: 'assistant', timestampMs: t0 + 1, operationType: 'Say', content: 'done', chars: 4, cjkChars: 0 },
+      { type: 'context_usage', timestampMs: t0 + 1, usagePercentage: 10.8 },
+      { type: 'turn_end', timestampMs: t0 + 5, stopReason: 'end_turn' },
+    ];
+    const idleReport = estimator.evaluate('claude-opus-5.5', settledEvents);
+    expect(idleReport.llmActivity.phase).toBe('idle');
+    expect(idleReport.llmActivity.effectiveLastLlmAtMs).toBe(t0 + 1);
+
+    // 2. 230s later, user sends next prompt and Kiro emits turn_start -> llm_streaming
+    const streamingEvents: ParsedSessionEvent[] = [
+      ...settledEvents,
+      { type: 'user', timestampMs: t0 + 230_000, content: 'next', chars: 4, cjkChars: 0 },
+      { type: 'turn_start', timestampMs: t0 + 232_000 },
+    ];
+    const streamingReport = estimator.evaluate('claude-opus-5.5', streamingEvents);
+    expect(streamingReport.llmActivity.phase).toBe('llm_streaming');
+    expect(streamingReport.llmActivity.lastActivityAtMs).toBe(t0 + 232_000);
+    // Strict billing anchor remains unchanged until creditSplit lands
+    expect(streamingReport.lastLlmAtMs).toBe(t0 + 1);
+
+    // 3. Model emits Reasoning 15s before creditSplit arrives -> effectiveLastLlmAtMs advances immediately
+    const reasoningEvents: ParsedSessionEvent[] = [
+      ...streamingEvents,
+      {
+        type: 'assistant',
+        timestampMs: t0 + 265_000,
+        operationType: 'Reasoning',
+        content: 'thinking...',
+        chars: 11,
+        cjkChars: 0,
+      },
+    ];
+    const reasoningReport = estimator.evaluate('claude-opus-5.5', reasoningEvents);
+    expect(reasoningReport.llmActivity.phase).toBe('llm_streaming');
+    expect(reasoningReport.llmActivity.effectiveLastLlmAtMs).toBe(t0 + 265_000);
+    expect(reasoningReport.turns).toHaveLength(1);
+
+    // 4. Model invokes a long-running tool -> tool_running (TTL must keep counting down from latest output)
+    const toolRunningEvents: ParsedSessionEvent[] = [
+      ...reasoningEvents,
+      {
+        type: 'tool_call',
+        timestampMs: t0 + 266_000,
+        toolCallId: 'tc-pwsh-1',
+        toolName: 'execute_pwsh',
+        argsChars: 20,
+        argsCjkChars: 0,
+      },
+    ];
+    const toolRunningReport = estimator.evaluate('claude-opus-5.5', toolRunningEvents);
+    expect(toolRunningReport.llmActivity.phase).toBe('tool_running');
+    expect(toolRunningReport.llmActivity.effectiveLastLlmAtMs).toBe(t0 + 266_000);
+
+    // 5. Tool finishes -> back to llm_streaming while model processes tool result
+    const afterToolEvents: ParsedSessionEvent[] = [
+      ...toolRunningEvents,
+      {
+        type: 'tool_result',
+        timestampMs: t0 + 275_000,
+        toolCallId: 'tc-pwsh-1',
+        chars: 100,
+        cjkChars: 0,
+        success: true,
+      },
+    ];
+    const afterToolReport = estimator.evaluate('claude-opus-5.5', afterToolEvents);
+    expect(afterToolReport.llmActivity.phase).toBe('llm_streaming');
+
+    // 6. Stale guard: if no new events arrive for > 180s, falls back to idle
+    expect(
+      resolveLiveActivityPhase(
+        afterToolReport.llmActivity.phase,
+        afterToolReport.llmActivity.lastActivityAtMs,
+        t0 + 275_000 + 60_000,
+      ),
+    ).toBe('llm_streaming');
+    expect(
+      resolveLiveActivityPhase(
+        afterToolReport.llmActivity.phase,
+        afterToolReport.llmActivity.lastActivityAtMs,
+        t0 + 275_000 + 181_000,
+      ),
+    ).toBe('idle');
+  });
+
+  it('classifies small-context large-delta warm step (e.g. 3.75% -> 4.95% in 9s) as HIT instead of false MISS', () => {
+    const t0 = Date.parse('2026-12-03T05:45:32.047Z');
+    // Real step 4 from sess_323e73f9: prevPct=3.75%, curPct=4.95% (dPct=1.20%), dCr=0.602, outChars=588, gap=9.1s
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 1.1013, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 2, usagePercentage: 3.75 },
+      {
+        type: 'assistant',
+        timestampMs: t0 + 8_500,
+        operationType: 'Reasoning',
+        content: 'x'.repeat(588),
+        chars: 588,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 9_100, main: 1.7036, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 9_102, usagePercentage: 4.95 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns).toHaveLength(2);
+    expect(report.turns[1]?.verdict).toBe('HIT');
+    expect(report.kpi.missCount).toBe(0);
+    expect(report.firstContextPct).toBeCloseTo(3.75, 2);
+  });
+
+  it('marks non-sonnet-5.5/opus-5.5 models as estimated and excludes their steps from TTL calibration', () => {
+    const t0 = Date.parse('2026-12-03T06:00:00.000Z');
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 1.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 15.0 },
+      { type: 'credit_split', timestampMs: t0 + 60_000, main: 1.4, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 60_005, usagePercentage: 15.0 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-haiku-4.5', events);
+
+    expect(report.kpi.isEstimated).toBe(true);
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
   });
 });

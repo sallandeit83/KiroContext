@@ -56,6 +56,7 @@ export type ParsedSessionEvent =
       readonly argsChars: number;
       readonly argsCjkChars: number;
       readonly editedFilePath?: string;
+      readonly editedFilePaths?: readonly string[];
       readonly toolOrigin?: string;
       readonly serverName?: string;
     }
@@ -68,6 +69,8 @@ export type ParsedSessionEvent =
       readonly success: boolean;
       readonly resultSnippet?: string;
       readonly hasImages?: boolean;
+      readonly serverName?: string;
+      readonly actionType?: string;
     }
   | {
       readonly type: 'compaction';
@@ -97,6 +100,20 @@ export type ParsedSessionEvent =
       readonly type: 'context_usage';
       readonly timestampMs: number;
       readonly usagePercentage: number;
+    }
+  | {
+      readonly type: 'turn_start';
+      readonly timestampMs: number;
+    }
+  | {
+      readonly type: 'turn_end';
+      readonly timestampMs: number;
+      readonly stopReason?: string;
+    }
+  | {
+      readonly type: 'session_event';
+      readonly timestampMs: number;
+      readonly category: string;
     }
   | {
       readonly type: 'other';

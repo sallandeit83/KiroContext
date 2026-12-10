@@ -12,14 +12,19 @@ export interface IncrementalReadResult {
 
 export class KiroSessionWatcher {
   private filePath: string | null = null;
+  private metaFilePath: string | null = null;
   private byteOffset = 0;
+  private lastMetaSignature: string | null = null;
   private parser: MessagesJsonlParser;
   private decoder = new StringDecoder('utf8');
   private fsWatcher: FSWatcher | null = null;
+  private metaFsWatcher: FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
+  private metaDebounceTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private reading = false;
   private pendingRead = false;
+  private checkingMeta = false;
 
   constructor(private readonly onCorruptLine?: (line: string, error: unknown) => void) {
     this.parser = new MessagesJsonlParser(onCorruptLine);
@@ -33,10 +38,12 @@ export class KiroSessionWatcher {
     return this.byteOffset;
   }
 
-  attach(filePath: string): void {
+  attach(filePath: string, metaFilePath?: string): void {
     this.stopWatching();
     this.filePath = filePath;
+    this.metaFilePath = metaFilePath ?? null;
     this.byteOffset = 0;
+    this.lastMetaSignature = null;
     this.parser.reset();
     this.decoder = new StringDecoder('utf8');
   }
@@ -44,7 +51,8 @@ export class KiroSessionWatcher {
   startWatching(
     onDelta: (result: IncrementalReadResult) => void,
     debounceMs = 150,
-    pollIntervalMs = 2000,
+    pollIntervalMs = 1000,
+    onMetaChange?: () => void,
   ): void {
     this.stopWatching();
     if (!this.filePath) {
@@ -71,9 +79,77 @@ export class KiroSessionWatcher {
       // File may not exist yet; poll timer will pick it up when created
     }
 
+    if (this.metaFilePath && onMetaChange) {
+      void this.captureInitialMetaSignature();
+      const triggerMetaCheck = () => {
+        if (this.metaDebounceTimer) {
+          clearTimeout(this.metaDebounceTimer);
+        }
+        this.metaDebounceTimer = setTimeout(() => {
+          void this.checkMetaChanged(onMetaChange);
+        }, debounceMs);
+      };
+
+      try {
+        this.metaFsWatcher = watch(this.metaFilePath, () => {
+          triggerMetaCheck();
+        });
+        this.metaFsWatcher.on('error', () => {
+          // Ignore transient watch errors on Windows; poll timer acts as fallback
+        });
+      } catch {
+        // session.json may not exist yet; poll timer will pick it up
+      }
+    }
+
     this.pollTimer = setInterval(() => {
       void this.runGuardedRead(onDelta);
+      if (this.metaFilePath && onMetaChange) {
+        void this.checkMetaChanged(onMetaChange);
+      }
     }, pollIntervalMs);
+  }
+
+  private async readMetaSignature(): Promise<string | null> {
+    if (!this.metaFilePath) {
+      return null;
+    }
+    try {
+      const s = await stat(this.metaFilePath);
+      return `${s.mtimeMs}:${s.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private async captureInitialMetaSignature(): Promise<void> {
+    const sig = await this.readMetaSignature();
+    if (sig !== null && this.lastMetaSignature === null) {
+      this.lastMetaSignature = sig;
+    }
+  }
+
+  private async checkMetaChanged(onMetaChange: () => void): Promise<void> {
+    if (this.checkingMeta || !this.metaFilePath) {
+      return;
+    }
+    this.checkingMeta = true;
+    try {
+      const sig = await this.readMetaSignature();
+      if (sig === null) {
+        return;
+      }
+      if (this.lastMetaSignature === null) {
+        this.lastMetaSignature = sig;
+        return;
+      }
+      if (sig !== this.lastMetaSignature) {
+        this.lastMetaSignature = sig;
+        onMetaChange();
+      }
+    } finally {
+      this.checkingMeta = false;
+    }
   }
 
   private async runGuardedRead(onDelta: (result: IncrementalReadResult) => void): Promise<void> {
@@ -153,6 +229,10 @@ export class KiroSessionWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.metaDebounceTimer) {
+      clearTimeout(this.metaDebounceTimer);
+      this.metaDebounceTimer = null;
+    }
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -161,12 +241,18 @@ export class KiroSessionWatcher {
       this.fsWatcher.close();
       this.fsWatcher = null;
     }
+    if (this.metaFsWatcher) {
+      this.metaFsWatcher.close();
+      this.metaFsWatcher = null;
+    }
   }
 
   dispose(): void {
     this.stopWatching();
     this.filePath = null;
+    this.metaFilePath = null;
     this.byteOffset = 0;
+    this.lastMetaSignature = null;
     this.parser.reset();
   }
 }

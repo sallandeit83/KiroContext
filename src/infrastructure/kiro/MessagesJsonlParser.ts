@@ -82,7 +82,17 @@ function extractSteeringDocs(rawDocs: unknown): SteeringDocStats[] {
 }
 
 const SAVINGS_MARKER_RE =
-  /truncated|keptOutBytes|savedBytes|totalRawBytes|savingsPercent|tokensKeptOut|tokensSaved|omitted/i;
+  /truncated|keptOutBytes|savedBytes|totalRawBytes|rawBytes|returnedBytes|savingsPercent|tokensKeptOut|tokensSaved|omitted/i;
+
+const COMPACT_STATS_KEYS = [
+  'rawBytes',
+  'returnedBytes',
+  'totalRawBytes',
+  'totalReturnedBytes',
+  'keptOutBytes',
+  'tokensKeptOut',
+  'stats',
+] as const;
 
 const COMPACTION_KIND_RE = /summariz|truncat|compact/i;
 const AGENT_NOTE_MODEL_RE = /The current model is\s+([^\n<]+)/i;
@@ -152,6 +162,28 @@ function extractResultSnippet(rawContent: string): string | undefined {
   if (unwrapped.length <= 4096) {
     return unwrapped;
   }
+  const trimmed = unwrapped.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (isRecord(parsed)) {
+        const compact: Record<string, unknown> = {};
+        let hasAny = false;
+        for (const key of COMPACT_STATS_KEYS) {
+          const val = getOwn(parsed, key);
+          if (val !== undefined) {
+            compact[key] = val;
+            hasAny = true;
+          }
+        }
+        if (hasAny) {
+          return JSON.stringify(compact);
+        }
+      }
+    } catch {
+      // Fall through to line-based snippet extraction
+    }
+  }
   const matchedLines = unwrapped
     .split(/\r?\n/)
     .filter((line) => SAVINGS_MARKER_RE.test(line));
@@ -159,6 +191,48 @@ function extractResultSnippet(rawContent: string): string | undefined {
     return unwrapped.slice(0, 2048);
   }
   return matchedLines.join('\n').slice(0, 2048);
+}
+
+function extractKiroMeta(payload: Record<string, unknown>): {
+  toolOrigin?: string;
+  serverName?: string;
+} {
+  const meta = getOwn(payload, '_meta');
+  if (!isRecord(meta)) {
+    return {};
+  }
+  const kiro = getOwn(meta, 'kiro');
+  if (!isRecord(kiro)) {
+    return {};
+  }
+  const origin = getOwn(kiro, 'toolOrigin');
+  const srv = getOwn(kiro, 'serverName');
+  return {
+    ...(typeof origin === 'string' ? { toolOrigin: origin } : {}),
+    ...(typeof srv === 'string' && srv.trim() ? { serverName: srv.trim() } : {}),
+  };
+}
+
+function parseProxyToolId(args: unknown): { serverName: string; toolName: string } | null {
+  if (!isRecord(args)) {
+    return null;
+  }
+  const rawId = getOwn(args, 'tool_id');
+  if (typeof rawId !== 'string') {
+    return null;
+  }
+  const parts = rawId
+    .trim()
+    .split('::')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  // Expected format: tool::<serverName>::<toolName>
+  if (parts.length < 3 || parts[0]!.toLowerCase() !== 'tool') {
+    return null;
+  }
+  const serverName = parts[1]!;
+  const toolName = parts.slice(2).join('_');
+  return serverName && toolName ? { serverName, toolName } : null;
 }
 
 function extractEditedFilePath(toolName: string, args: unknown): string | undefined {
@@ -174,6 +248,36 @@ function extractEditedFilePath(toolName: string, args: unknown): string | undefi
     return typeof p === 'string' && p.trim() ? p.trim() : undefined;
   }
   return undefined;
+}
+
+function extractEditedFilePaths(toolName: string, args: unknown): readonly string[] | undefined {
+  if (!isRecord(args)) {
+    return undefined;
+  }
+  const lower = toolName.toLowerCase();
+  if (lower !== 'apply_edits' && !lower.endsWith('_apply_edits')) {
+    return undefined;
+  }
+  const nestedArgs = getOwn(args, 'arguments');
+  const effectiveArgs = isRecord(nestedArgs) ? nestedArgs : args;
+  if (getOwn(effectiveArgs, 'dryRun') === true) {
+    return undefined;
+  }
+  const edits = getOwn(effectiveArgs, 'edits');
+  if (!Array.isArray(edits) || edits.length === 0) {
+    return undefined;
+  }
+  const paths: string[] = [];
+  for (const item of edits) {
+    if (!isRecord(item)) {
+      continue;
+    }
+    const p = getOwn(item, 'path');
+    if (typeof p === 'string' && p.trim()) {
+      paths.push(p.trim());
+    }
+  }
+  return paths.length > 0 ? paths : undefined;
 }
 
 export class MessagesJsonlParser {
@@ -298,25 +402,18 @@ export class MessagesJsonlParser {
       }
       case 'tool_call': {
         const toolCallId = asString(getOwn(payload, 'toolCallId'));
-        const toolName = asString(getOwn(payload, 'toolName'));
+        const rawToolName = asString(getOwn(payload, 'toolName'));
         const args = getOwn(payload, 'args');
-        const argsText = toolName + asString(args);
-        const meta = getOwn(payload, '_meta');
-        let toolOrigin: string | undefined;
-        let serverName: string | undefined;
-        if (isRecord(meta)) {
-          const kiro = getOwn(meta, 'kiro');
-          if (isRecord(kiro)) {
-            const origin = getOwn(kiro, 'toolOrigin');
-            if (typeof origin === 'string') {
-              toolOrigin = origin;
-            }
-            const srv = getOwn(kiro, 'serverName');
-            if (typeof srv === 'string' && srv.trim()) {
-              serverName = srv.trim();
-            }
-          }
-        }
+        const argsText = rawToolName + asString(args);
+        const kiroMeta = extractKiroMeta(payload);
+        const proxyTarget =
+          rawToolName === 'tool_call' || !kiroMeta.serverName ? parseProxyToolId(args) : null;
+        const serverName = kiroMeta.serverName ?? proxyTarget?.serverName;
+        const toolName =
+          rawToolName === 'tool_call' && proxyTarget
+            ? `mcp_${proxyTarget.serverName}_${proxyTarget.toolName}`
+            : rawToolName;
+        const editedFilePaths = extractEditedFilePaths(toolName, args);
         return {
           type: 'tool_call',
           timestampMs,
@@ -325,7 +422,8 @@ export class MessagesJsonlParser {
           argsChars: argsText.length,
           argsCjkChars: countCjkChars(argsText),
           editedFilePath: extractEditedFilePath(toolName, args),
-          toolOrigin,
+          ...(editedFilePaths ? { editedFilePaths } : {}),
+          toolOrigin: kiroMeta.toolOrigin,
           serverName,
         };
       }
@@ -335,6 +433,12 @@ export class MessagesJsonlParser {
         const success = getOwn(payload, 'success') !== false;
         const resultSnippet = extractResultSnippet(content);
         const hasImages = hasToolResultImages(content, payload);
+        const kiroMeta = extractKiroMeta(payload);
+        const actionTypeRaw = getOwn(payload, 'actionType');
+        const actionType =
+          typeof actionTypeRaw === 'string' && actionTypeRaw.trim()
+            ? actionTypeRaw.trim()
+            : undefined;
         return {
           type: 'tool_result',
           timestampMs,
@@ -344,6 +448,8 @@ export class MessagesJsonlParser {
           success,
           resultSnippet,
           ...(hasImages ? { hasImages: true } : {}),
+          ...(kiroMeta.serverName ? { serverName: kiroMeta.serverName } : {}),
+          ...(actionType ? { actionType } : {}),
         };
       }
       case 'tombstone': {
@@ -385,6 +491,28 @@ export class MessagesJsonlParser {
           type: 'hook_invoked',
           timestampMs,
           ...(hookName ? { hookName } : {}),
+        };
+      }
+      case 'turn_start': {
+        return {
+          type: 'turn_start',
+          timestampMs,
+        };
+      }
+      case 'turn_end': {
+        const stopReason = asString(getOwn(payload, 'stopReason')) || undefined;
+        return {
+          type: 'turn_end',
+          timestampMs,
+          ...(stopReason ? { stopReason } : {}),
+        };
+      }
+      case 'session_event': {
+        const category = asString(getOwn(payload, 'category')) || 'unknown';
+        return {
+          type: 'session_event',
+          timestampMs,
+          category,
         };
       }
       case 'session_metadata': {

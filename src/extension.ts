@@ -9,6 +9,7 @@ import {
 } from './application/MonitorActiveSessionUseCase';
 import type { ExternalFixedPromptStats } from './domain/models/ContextComposition';
 import type { ParsedSessionEvent, SessionSummary } from './domain/models/SessionSnapshot';
+import { resolveLiveActivityPhase } from './domain/models/TurnMetric';
 import type { AgyDartStatusSnapshot, ToolSavingsSummary } from './domain/ports/McpConfigPort';
 import { KeepalivePolicy } from './domain/services/KeepalivePolicy';
 import { SessionId } from './domain/value-objects/SessionId';
@@ -28,7 +29,7 @@ import type { SidebarViewModel, WebviewToHostMessage } from './infrastructure/vs
 
 interface ExtensionSettings {
   readonly kiroHome: string;
-  readonly agyDartPath: string;
+  readonly contextCarePath: string;
   readonly coldHandoffMaxChars: number;
   readonly keepaliveLeadSec: number;
   readonly keepaliveMaxCount: number;
@@ -38,14 +39,14 @@ interface ExtensionSettings {
 
 function readSettings(): ExtensionSettings {
   const cfg = vscode.workspace.getConfiguration('kiroContext');
+  const contextCarePath =
+    cfg.get<string>('contextCarePath', '').trim() || cfg.get<string>('agyDartPath', '').trim();
   return {
     kiroHome: cfg.get<string>('kiroHome', '').trim(),
-    agyDartPath: cfg
-      .get<string>('agyDartPath', 'C:\\Users\\admin\\.gemini\\config\\plugins\\agy-dart')
-      .trim(),
+    contextCarePath,
     coldHandoffMaxChars: cfg.get<number>('coldHandoffMaxChars', 2500),
     keepaliveLeadSec: cfg.get<number>('keepaliveLeadSec', 40),
-    keepaliveMaxCount: cfg.get<number>('keepaliveMaxCount', 3),
+    keepaliveMaxCount: cfg.get<number>('keepaliveMaxCount', 2),
     explicitTtlSec: cfg.get<number>('explicitTtlSec', 0),
     keepalivePromptText: cfg.get<string>(
       'keepalivePromptText',
@@ -108,7 +109,7 @@ class KiroContextController implements vscode.Disposable {
     this.keepaliveCoordinator = this.createKeepaliveCoordinator();
     this.statusBar = new StatusBarController();
     this.mcpStatus = {
-      pluginPath: this.settings.agyDartPath,
+      pluginPath: this.settings.contextCarePath,
       pluginInstalled: false,
       fast: { name: 'fast', status: 'missing', scope: 'none' },
       context: { name: 'context', status: 'missing', scope: 'none' },
@@ -124,7 +125,7 @@ class KiroContextController implements vscode.Disposable {
     return new ManageAgyDartMcpUseCase(
       new KiroMcpConfigAdapter({
         kiroHome: this.settings.kiroHome || undefined,
-        pluginPath: this.settings.agyDartPath,
+        pluginPath: this.settings.contextCarePath || undefined,
         commands: vscode.commands,
       }),
     );
@@ -261,13 +262,34 @@ class KiroContextController implements vscode.Disposable {
 
   private async discoverSessionsAndMaybeSwitch(): Promise<void> {
     const wsPaths = getWorkspacePaths();
+    const prevListSignature = this.sessions
+      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.status}`)
+      .join('|');
     this.sessions = await this.locator.listWorkspaceSessions(wsPaths);
-    if (this.selectionMode !== 'auto') {
-      return;
+    const nextListSignature = this.sessions
+      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.status}`)
+      .join('|');
+
+    if (this.selectionMode === 'auto') {
+      const newest = this.sessions[0] ?? null;
+      if (newest && newest.id !== this.activeSession?.id) {
+        await this.attachSession(newest);
+        return;
+      }
     }
-    const newest = this.sessions[0] ?? null;
-    if (newest && newest.id !== this.activeSession?.id) {
-      await this.attachSession(newest);
+
+    if (this.activeSession) {
+      const latest = this.sessions.find((s) => s.id === this.activeSession?.id);
+      if (latest) {
+        const applied = await this.applyUpdatedSessionMeta(latest);
+        if (applied) {
+          return;
+        }
+      }
+    }
+
+    if (nextListSignature !== prevListSignature) {
+      this.pushViewState();
     }
   }
 
@@ -308,16 +330,78 @@ class KiroContextController implements vscode.Disposable {
     this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(session.sessionDir);
 
     const messagesPath = join(session.sessionDir, 'messages.jsonl');
-    this.watcher.attach(messagesPath);
+    const metaPath = join(session.sessionDir, 'session.json');
+    this.watcher.attach(messagesPath, metaPath);
     const initial = await this.watcher.readIncremental();
     this.applyEventDelta(initial.events, true);
 
     await this.recomputeAndPublish();
 
-    this.watcher.startWatching((delta) => {
-      this.applyEventDelta(delta.events, delta.wasReset);
-      void this.onIncrementalEvents();
-    });
+    this.watcher.startWatching(
+      (delta) => {
+        this.applyEventDelta(delta.events, delta.wasReset);
+        const shouldScanSnapshots =
+          delta.wasReset ||
+          delta.events.some(
+            (e) => e.type === 'tool_call' || e.type === 'tool_result' || e.type === 'turn_end',
+          );
+        void this.onIncrementalEvents(shouldScanSnapshots);
+      },
+      150,
+      1000,
+      () => {
+        void this.syncActiveSessionMeta();
+      },
+    );
+  }
+
+  private replaceSessionInList(updated: SessionSummary): void {
+    const idx = this.sessions.findIndex((s) => s.id === updated.id);
+    if (idx >= 0) {
+      this.sessions[idx] = updated;
+    }
+  }
+
+  private async applyUpdatedSessionMeta(latest: SessionSummary): Promise<boolean> {
+    if (!this.activeSession || latest.id !== this.activeSession.id) {
+      return false;
+    }
+    const prev = this.activeSession;
+    const modelChanged = prev.modelId !== latest.modelId;
+    const metaChanged =
+      modelChanged ||
+      prev.modelDisplay !== latest.modelDisplay ||
+      prev.title !== latest.title ||
+      prev.status !== latest.status ||
+      prev.lastModifiedAt !== latest.lastModifiedAt;
+
+    if (!metaChanged) {
+      return false;
+    }
+
+    this.activeSession = latest;
+    this.replaceSessionInList(latest);
+    if (modelChanged) {
+      await this.recomputeAndPublish();
+    } else {
+      this.updateStatusBar(Date.now());
+      this.pushViewState();
+    }
+    return true;
+  }
+
+  private async syncActiveSessionMeta(): Promise<void> {
+    if (!this.activeSession) {
+      return;
+    }
+    const latest = await this.locator.readSessionMeta(
+      this.activeSession.sessionDir,
+      this.activeSession,
+    );
+    if (!latest) {
+      return;
+    }
+    await this.applyUpdatedSessionMeta(latest);
   }
 
   private applyEventDelta(events: readonly ParsedSessionEvent[], wasReset: boolean): void {
@@ -328,13 +412,23 @@ class KiroContextController implements vscode.Disposable {
     }
   }
 
-  private async onIncrementalEvents(): Promise<void> {
+  private async onIncrementalEvents(shouldScanSnapshots: boolean): Promise<void> {
     if (!this.activeSession) {
       return;
     }
-    this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(
+    const latestMeta = await this.locator.readSessionMeta(
       this.activeSession.sessionDir,
+      this.activeSession,
     );
+    if (latestMeta && latestMeta.id === this.activeSession.id) {
+      this.activeSession = latestMeta;
+      this.replaceSessionInList(latestMeta);
+    }
+    if (shouldScanSnapshots) {
+      this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(
+        this.activeSession.sessionDir,
+      );
+    }
     await this.recomputeAndPublish();
   }
 
@@ -381,14 +475,18 @@ class KiroContextController implements vscode.Disposable {
     const nowMs = Date.now();
     this.updateStatusBar(nowMs);
 
-    const remainingSec = this.latestState.ttlWindow.remainingSecAt(
-      this.latestState.cacheReport.lastLlmAtMs,
-      nowMs,
-    );
-    const anchorMs = this.latestState.cacheReport.lastLlmAtMs;
+    const activity = this.latestState.cacheReport.llmActivity;
+    const livePhase = resolveLiveActivityPhase(activity.phase, activity.lastActivityAtMs, nowMs);
+    // While the agent is actively streaming or executing a tool, never interrupt with keepalive/alerts
+    if (livePhase !== 'idle') {
+      return;
+    }
+
+    const anchorMs = activity.effectiveLastLlmAtMs;
     if (anchorMs === null) {
       return;
     }
+    const remainingSec = this.latestState.ttlWindow.remainingSecAt(anchorMs, nowMs);
 
     const tickRes = await this.keepaliveCoordinator.tick({
       sessionId: this.activeSession.id,
@@ -437,14 +535,11 @@ class KiroContextController implements vscode.Disposable {
       this.statusBar.setIdle();
       return;
     }
-    const remainingSec = this.latestState.ttlWindow.remainingSecAt(
-      this.latestState.cacheReport.lastLlmAtMs,
-      nowMs,
-    );
-    const health = this.latestState.ttlWindow.statusAt(
-      this.latestState.cacheReport.lastLlmAtMs,
-      nowMs,
-    );
+    const activity = this.latestState.cacheReport.llmActivity;
+    const livePhase = resolveLiveActivityPhase(activity.phase, activity.lastActivityAtMs, nowMs);
+    const anchorMs = activity.effectiveLastLlmAtMs;
+    const remainingSec = this.latestState.ttlWindow.remainingSecAt(anchorMs, nowMs);
+    const health = this.latestState.ttlWindow.statusAt(anchorMs, nowMs);
 
     this.statusBar.update({
       title: this.activeSession.title,
@@ -453,6 +548,7 @@ class KiroContextController implements vscode.Disposable {
       health,
       contextPct: this.latestState.cacheReport.latestContextPct,
       keepaliveEnabled: this.keepaliveCoordinator.getSnapshot().enabled,
+      activityPhase: livePhase,
     });
   }
 
@@ -496,8 +592,11 @@ class KiroContextController implements vscode.Disposable {
     }
 
     const state = this.latestState;
-    const remainingSec = state.ttlWindow.remainingSecAt(state.cacheReport.lastLlmAtMs, nowMs);
-    const health = state.ttlWindow.statusAt(state.cacheReport.lastLlmAtMs, nowMs);
+    const activity = state.cacheReport.llmActivity;
+    const livePhase = resolveLiveActivityPhase(activity.phase, activity.lastActivityAtMs, nowMs);
+    const anchorMs = activity.effectiveLastLlmAtMs;
+    const remainingSec = state.ttlWindow.remainingSecAt(anchorMs, nowMs);
+    const health = state.ttlWindow.statusAt(anchorMs, nowMs);
     const coldPreview = this.handoffUseCase.previewCold({
       session: this.activeSession,
       events: this.accumulatedEvents,
@@ -520,12 +619,14 @@ class KiroContextController implements vscode.Disposable {
       ttl: {
         ttlSec: state.ttlWindow.ttlSec,
         remainingSec,
-        lastLlmAtMs: state.cacheReport.lastLlmAtMs,
+        lastLlmAtMs: anchorMs,
         source: state.ttlWindow.source,
         confidence: state.ttlWindow.confidence,
         health,
         lowerBoundSec: state.ttlWindow.lowerBoundSec,
         upperBoundSec: state.ttlWindow.upperBoundSec,
+        activityPhase: livePhase,
+        lastActivityAtMs: activity.lastActivityAtMs,
       },
       contextPct: state.cacheReport.latestContextPct,
       kpi: state.cacheReport.kpi,
@@ -537,7 +638,7 @@ class KiroContextController implements vscode.Disposable {
         promptText: this.settings.keepalivePromptText,
       },
       handoff: {
-        primaryMode: remainingSec > 0 ? 'warm' : 'cold',
+        primaryMode: livePhase === 'llm_streaming' || remainingSec > 0 ? 'warm' : 'cold',
         modifiedFileCount: coldPreview.stats.modifiedFileCount,
         recentUserCount: coldPreview.stats.recentUserCount,
         hasAssistantConclusion: coldPreview.stats.hasAssistantConclusion,

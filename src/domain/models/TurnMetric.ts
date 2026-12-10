@@ -96,6 +96,36 @@ export interface CacheKpiSummary {
   readonly pricingBasis: CachePricingBasis;
 }
 
+export type LlmActivityPhase = 'idle' | 'llm_streaming' | 'tool_running';
+
+export interface LlmActivityState {
+  readonly phase: LlmActivityPhase;
+  readonly lastActivityAtMs: number | null;
+  readonly effectiveLastLlmAtMs: number | null;
+}
+
+export const LLM_STREAMING_STALE_MS = 180_000;
+
+export function resolveLiveActivityPhase(
+  phase: LlmActivityPhase | undefined,
+  lastActivityAtMs: number | null | undefined,
+  nowMs: number,
+  maxStaleMs = LLM_STREAMING_STALE_MS,
+): LlmActivityPhase {
+  if (!phase || phase === 'idle') {
+    return 'idle';
+  }
+  if (
+    phase === 'llm_streaming' &&
+    typeof lastActivityAtMs === 'number' &&
+    Number.isFinite(lastActivityAtMs) &&
+    nowMs - lastActivityAtMs > maxStaleMs
+  ) {
+    return 'idle';
+  }
+  return phase;
+}
+
 export interface CacheEvaluationReport {
   readonly modelId: string;
   readonly turns: readonly TurnMetric[];
@@ -103,6 +133,8 @@ export interface CacheEvaluationReport {
   readonly kpi: CacheKpiSummary;
   readonly missAttribution: CacheMissAttributionSummary;
   readonly lastLlmAtMs: number | null;
+  readonly llmActivity: LlmActivityState;
+  readonly firstContextPct: number;
   readonly latestContextPct: number;
   readonly contextWindowTokens: number;
   readonly defaultTtlSec: number;

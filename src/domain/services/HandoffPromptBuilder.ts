@@ -1,5 +1,6 @@
 import type { HandoffDraft } from '../models/HandoffDraft';
 import type { ParsedSessionEvent, SessionSummary } from '../models/SessionSnapshot';
+import { filterModifiedCodeFiles } from './ModifiedFileFilter';
 
 export interface WarmHandoffInput {
   readonly session: SessionSummary;
@@ -98,18 +99,19 @@ export class HandoffPromptBuilder {
     }
 
     // Section 1: Header + modified files
+    const codeModifiedFiles = filterModifiedCodeFiles(input.modifiedFiles);
     const wsPath = input.session.workspacePaths[0] ?? '未知工作区';
     const baseHeaderLines = [
-      '## 上下文接续包（纯本地零积分生成）',
+      '## 上下文接续包',
       `- 会话：${input.session.title} (\`${input.session.id}\`)`,
       `- 工作区：${wsPath} | 模型：${input.session.modelDisplay}`,
     ];
     let headerSection = baseHeaderLines.join('\n');
-    if (input.modifiedFiles.length > 0) {
-      const filesPrefix = `\n- 变更文件(${input.modifiedFiles.length})：`;
+    if (codeModifiedFiles.length > 0) {
+      const filesPrefix = `\n- 变更文件(${codeModifiedFiles.length})：`;
       const remainingForFiles = headerBudget - headerSection.length - filesPrefix.length;
       if (remainingForFiles > 20) {
-        const fileList = this.fitFileList(input.modifiedFiles, remainingForFiles);
+        const fileList = this.fitFileList(codeModifiedFiles, remainingForFiles);
         headerSection += `${filesPrefix}${fileList}`;
       }
     }
@@ -140,7 +142,7 @@ export class HandoffPromptBuilder {
     userSection = truncate(userSection, userBudget);
 
     // Section 3: Latest assistant Say conclusion
-    const sayHeader = '### 末次助手结论（Say）\n';
+    const sayHeader = '### 末次助手结论\n';
     const sayBody = latestSay
       ? truncate(latestSay, Math.max(40, sayBudget - sayHeader.length))
       : '（无末次助手结论记录）';
@@ -163,7 +165,7 @@ export class HandoffPromptBuilder {
       prompt,
       stats: {
         charCount: prompt.length,
-        modifiedFileCount: input.modifiedFiles.length,
+        modifiedFileCount: codeModifiedFiles.length,
         recentUserCount: recentUsers.length,
         hasAssistantConclusion: latestSay.length > 0,
       },

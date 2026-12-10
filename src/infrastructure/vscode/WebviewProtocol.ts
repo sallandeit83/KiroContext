@@ -2,6 +2,7 @@ import type { ContextComposition } from '../../domain/models/ContextComposition'
 import type {
   CacheKpiSummary,
   CacheMissAttributionSummary,
+  LlmActivityPhase,
   TurnMetric,
 } from '../../domain/models/TurnMetric';
 import type { AgyDartStatusSnapshot } from '../../domain/ports/McpConfigPort';
@@ -37,6 +38,8 @@ export interface SidebarViewModel {
     readonly health: TtlHealthStatus;
     readonly lowerBoundSec?: number;
     readonly upperBoundSec?: number;
+    readonly activityPhase?: LlmActivityPhase;
+    readonly lastActivityAtMs?: number | null;
   };
   readonly contextPct: number;
   readonly kpi?: CacheKpiSummary;

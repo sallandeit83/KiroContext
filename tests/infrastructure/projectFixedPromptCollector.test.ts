@@ -50,6 +50,6 @@ describe('ProjectFixedPromptCollector', () => {
     expect(snapshot.skillNames).toEqual(['code-review']);
     expect(snapshot.skillChars).toBeGreaterThan(10);
     expect(snapshot.mcpServerNames).toEqual(['fast']);
-    expect(snapshot.mcpEstimatedTokens).toBe(15);
+    expect(snapshot.mcpEstimatedTokens).toBe(50);
   });
 });

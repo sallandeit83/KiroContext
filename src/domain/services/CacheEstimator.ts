@@ -2,6 +2,8 @@ import type { ParsedSessionEvent } from '../models/SessionSnapshot';
 import type {
   CacheEvaluationReport,
   CacheVerdict,
+  LlmActivityPhase,
+  LlmActivityState,
   TurnMetric,
   TurnStepSignals,
 } from '../models/TurnMetric';
@@ -80,6 +82,8 @@ export class CacheEstimator {
         : 0;
 
     const lastTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+    const lastLlmAtMs = lastTurn ? lastTurn.timestampMs : null;
+    const llmActivity = this.extractLlmActivity(events, lastLlmAtMs);
     const warmRatio = profile.wCold > 0 ? profile.wWarm / profile.wCold : 0.28;
     const warmToColdRatioPercent = Number((warmRatio * 100).toFixed(1));
     const singleHitSavingsPercent = Number(((1 - warmRatio) * 100).toFixed(1));
@@ -112,11 +116,22 @@ export class CacheEstimator {
         },
       },
       missAttribution: attributed.summary,
-      lastLlmAtMs: lastTurn ? lastTurn.timestampMs : null,
+      lastLlmAtMs,
+      llmActivity,
+      firstContextPct: turns.length > 0 ? turns[0]!.contextPct : this.findFirstContextPct(events),
       latestContextPct: lastTurn ? lastTurn.contextPct : this.findLatestContextPct(events),
       contextWindowTokens: profile.contextWindowTokens,
       defaultTtlSec: profile.defaultTtlSec,
     };
+  }
+
+  private findFirstContextPct(events: readonly ParsedSessionEvent[]): number {
+    for (const evt of events) {
+      if (evt.type === 'context_usage' && evt.usagePercentage > 0) {
+        return evt.usagePercentage;
+      }
+    }
+    return 0;
   }
 
   private findLatestContextPct(events: readonly ParsedSessionEvent[]): number {
@@ -127,6 +142,89 @@ export class CacheEstimator {
       }
     }
     return 0;
+  }
+
+  private extractLlmActivity(
+    events: readonly ParsedSessionEvent[],
+    lastLlmAtMs: number | null,
+  ): LlmActivityState {
+    let inTurn = false;
+    const pendingToolCalls = new Set<string>();
+    let lastActivityAtMs: number | null = lastLlmAtMs;
+    let latestLlmOutputAtMs: number | null = null;
+    let lastMainCredit: number | null = null;
+
+    const bumpActivity = (ts: number) => {
+      if (ts > 0 && (lastActivityAtMs === null || ts > lastActivityAtMs)) {
+        lastActivityAtMs = ts;
+      }
+    };
+
+    for (const event of events) {
+      if (event.type === 'turn_start') {
+        inTurn = true;
+        pendingToolCalls.clear();
+        bumpActivity(event.timestampMs);
+      } else if (event.type === 'turn_end') {
+        inTurn = false;
+        pendingToolCalls.clear();
+        bumpActivity(event.timestampMs);
+      } else if (event.type === 'session_event') {
+        if (event.category === 'session_pause') {
+          inTurn = false;
+          pendingToolCalls.clear();
+          bumpActivity(event.timestampMs);
+        }
+      } else if (event.type === 'assistant') {
+        if (event.timestampMs > 0 && (latestLlmOutputAtMs === null || event.timestampMs > latestLlmOutputAtMs)) {
+          latestLlmOutputAtMs = event.timestampMs;
+        }
+        bumpActivity(event.timestampMs);
+      } else if (event.type === 'tool_call') {
+        if (event.toolCallId) {
+          pendingToolCalls.add(event.toolCallId);
+        }
+        if (event.timestampMs > 0 && (latestLlmOutputAtMs === null || event.timestampMs > latestLlmOutputAtMs)) {
+          latestLlmOutputAtMs = event.timestampMs;
+        }
+        bumpActivity(event.timestampMs);
+      } else if (event.type === 'tool_result') {
+        if (event.toolCallId) {
+          pendingToolCalls.delete(event.toolCallId);
+        }
+        bumpActivity(event.timestampMs);
+      } else if (event.type === 'credit_split') {
+        const isMainAdvance =
+          (lastMainCredit === null && event.main > 0) ||
+          (lastMainCredit !== null && event.main > lastMainCredit + 1e-9);
+        if (isMainAdvance) {
+          lastMainCredit = event.main;
+          bumpActivity(event.timestampMs);
+        }
+      } else if (event.type === 'context_usage') {
+        bumpActivity(event.timestampMs);
+      }
+    }
+
+    const phase: LlmActivityPhase = !inTurn
+      ? 'idle'
+      : pendingToolCalls.size > 0
+        ? 'tool_running'
+        : 'llm_streaming';
+
+    let effectiveLastLlmAtMs: number | null = lastLlmAtMs;
+    if (
+      latestLlmOutputAtMs !== null &&
+      (effectiveLastLlmAtMs === null || latestLlmOutputAtMs > effectiveLastLlmAtMs)
+    ) {
+      effectiveLastLlmAtMs = latestLlmOutputAtMs;
+    }
+
+    return {
+      phase,
+      lastActivityAtMs,
+      effectiveLastLlmAtMs,
+    };
   }
 
   private extractLlmSteps(events: readonly ParsedSessionEvent[]): RawLlmStep[] {
@@ -361,14 +459,21 @@ export class CacheEstimator {
       let estimatedSavedCredit = 0;
       let refillWasteCredit = 0;
 
+      const isLowSnrSmallContextJump = prevPct < 6 && deltaPct > prevPct * 0.25;
+
       if (position <= 0.35) {
         verdict = 'HIT';
         reason = `热命中斜率 ${adjustedSlope.toFixed(4)} cr/%`;
         estimatedSavedCredit = Math.max(0, slopeSpread * prevPct);
-      } else if (position >= 0.65) {
+      } else if (position >= 0.65 && !isLowSnrSmallContextJump) {
         verdict = 'MISS';
         reason = `冷重填斜率 ${adjustedSlope.toFixed(4)} cr/%`;
         refillWasteCredit = Math.max(0, slopeSpread * prevPct);
+      } else if (position >= 0.65 && isLowSnrSmallContextJump) {
+        verdict = 'PARTIAL';
+        reason = `小上下文大增量（低信噪比，不计失效）`;
+        estimatedSavedCredit = 0;
+        refillWasteCredit = 0;
       } else {
         verdict = 'PARTIAL';
         reason = `灰区部分命中 ${adjustedSlope.toFixed(4)} cr/%`;
@@ -385,6 +490,7 @@ export class CacheEstimator {
         signals.hasMultimodalMedia ||
         signals.hasSystemInjection;
       const isCalibrationCandidate =
+        stepProfile.calibrated &&
         prevPct >= 8 &&
         !outputDominant &&
         !hasNonIdleCauseSignal &&

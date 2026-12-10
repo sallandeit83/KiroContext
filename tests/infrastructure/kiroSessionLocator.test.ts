@@ -71,4 +71,51 @@ describe('KiroSessionLocator', () => {
     expect(sessions[0]?.modelDisplay).toBe('Claude Opus 5.5');
     expect(sessions[1]?.id).toBe('sess_old');
   });
+
+  it('ignores stale contextSnapshotModelDisplay when its modelId lags behind session modelId', async () => {
+    const kiroHome = mkdtempSync(join(tmpdir(), 'kiro-locator-model-'));
+    tempDirs.push(kiroHome);
+
+    const sessionDir = join(kiroHome, 'sessions', 'abc123', 'sess_switched');
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      join(sessionDir, 'session.json'),
+      JSON.stringify({
+        id: 'sess_switched',
+        title: 'Switched Model Session',
+        modelId: 'claude-sonnet-5.5',
+        contextSnapshotModelDisplay: {
+          modelId: 'claude-opus-5.5',
+          display: 'Claude Opus 5.5',
+        },
+        workspacePaths: ['d:\\Work\\DemoApp'],
+        status: 'in_progress',
+      }),
+    );
+
+    const locator = new KiroSessionLocator(kiroHome);
+    const meta = await locator.readSessionMeta(sessionDir);
+
+    expect(meta?.modelId).toBe('claude-sonnet-5.5');
+    expect(meta?.modelDisplay).toBe('claude-sonnet-5.5');
+
+    // When contextSnapshotModelDisplay catches up (even with qdev:: prefix), display is used again
+    writeFileSync(
+      join(sessionDir, 'session.json'),
+      JSON.stringify({
+        id: 'sess_switched',
+        title: 'Switched Model Session',
+        modelId: 'claude-sonnet-5.5',
+        contextSnapshotModelDisplay: {
+          modelId: 'qdev::claude-sonnet-5.5',
+          display: 'Claude Sonnet 5.5',
+        },
+        workspacePaths: ['d:\\Work\\DemoApp'],
+        status: 'in_progress',
+      }),
+    );
+
+    const updated = await locator.readSessionMeta(sessionDir);
+    expect(updated?.modelDisplay).toBe('Claude Sonnet 5.5');
+  });
 });

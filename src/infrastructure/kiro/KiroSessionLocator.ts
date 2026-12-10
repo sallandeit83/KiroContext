@@ -18,6 +18,10 @@ function normalizePath(rawPath: string): string {
   return unified.toLowerCase();
 }
 
+function normalizeModelId(raw: string): string {
+  return raw.trim().toLowerCase().replace(/^qdev::/, '');
+}
+
 function toStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -142,8 +146,16 @@ export class KiroSessionLocator implements SessionSourcePort {
     let modelDisplay = fallback?.modelDisplay ?? modelId;
     if (json) {
       const displayObj = getOwn(json, 'contextSnapshotModelDisplay');
-      if (isRecord(displayObj) && typeof getOwn(displayObj, 'display') === 'string') {
-        modelDisplay = getOwn<string>(displayObj, 'display') ?? modelId;
+      const displayText = isRecord(displayObj) ? getOwn(displayObj, 'display') : undefined;
+      const displayModelId = isRecord(displayObj) ? getOwn(displayObj, 'modelId') : undefined;
+      const isDisplayConsistent =
+        typeof displayModelId !== 'string' ||
+        !displayModelId.trim() ||
+        normalizeModelId(displayModelId) === normalizeModelId(modelId);
+      if (typeof displayText === 'string' && displayText.trim() && isDisplayConsistent) {
+        modelDisplay = displayText;
+      } else {
+        modelDisplay = modelId;
       }
     }
 

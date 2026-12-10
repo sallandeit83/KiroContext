@@ -116,6 +116,39 @@ describe('ContextCompositionAnalyzer', () => {
     expect(result.categories).toHaveLength(7);
   });
 
+  it('returns zeroed composition for an empty new session even when externalFixedPrompts are provided', () => {
+    const analyzer = new ContextCompositionAnalyzer();
+    const result = analyzer.analyze([], {
+      externalFixedPrompts: {
+        agentsMdFiles: ['AGENTS.md'],
+        agentsMdChars: 8000,
+        agentsMdCjkChars: 2000,
+        steeringFiles: ['rules.md'],
+        steeringChars: 12000,
+        steeringCjkChars: 3000,
+        skillNames: ['solid', 'ppt-master'],
+        skillChars: 4000,
+        skillCjkChars: 1000,
+        mcpServerNames: ['fast', 'context'],
+        mcpEstimatedTokens: 300,
+      },
+    });
+
+    expect(result.totalEstimatedTokens).toBe(0);
+    expect(result.prefixEstimatedTokens).toBe(0);
+    expect(result.conversationEstimatedTokens).toBe(0);
+    expect(result.highestCategory).toBeNull();
+    expect(result.categories).toHaveLength(7);
+    for (const cat of result.categories) {
+      expect(cat.estimatedTokens).toBe(0);
+      expect(cat.percentage).toBe(0);
+    }
+    expect(result.fixedPromptBreakdown.agentsMd.estimatedTokens).toBe(0);
+    expect(result.fixedPromptBreakdown.steering.estimatedTokens).toBe(0);
+    expect(result.fixedPromptBreakdown.skills.estimatedTokens).toBe(0);
+    expect(result.fixedPromptBreakdown.mcp.estimatedTokens).toBe(0);
+  });
+
   it('merges opening URI-only steering_inclusion docs with later conditional steering docs and uses deferred MCP weighting', () => {
     const events: ParsedSessionEvent[] = [
       // Opening always-included steering (URI strings -> chars: 0)
@@ -136,7 +169,7 @@ describe('ContextCompositionAnalyzer', () => {
           { id: 'file:///d%3A/Work/App/.kiro/steering/wms-guide.md', displayName: 'wms-guide', chars: 800 },
         ],
       },
-      // One actually invoked MCP server out of 34 configured
+      // One actually invoked MCP server out of 34 configured (Kiro v1.6.8 uses toolOrigin: 'default')
       {
         type: 'tool_call',
         timestampMs: 2500,
@@ -144,7 +177,7 @@ describe('ContextCompositionAnalyzer', () => {
         toolName: 'mcp_fast_read_slices',
         argsChars: 40,
         argsCjkChars: 0,
-        toolOrigin: 'client',
+        toolOrigin: 'default',
         serverName: 'fast',
       },
     ];
@@ -184,5 +217,38 @@ describe('ContextCompositionAnalyzer', () => {
     expect(result.fixedPromptBreakdown.mcp.enabledServerCount).toBe(34);
     expect(result.fixedPromptBreakdown.mcp.loadedServerCount).toBe(1);
     expect(result.fixedPromptBreakdown.mcp.estimatedTokens).toBe(34 * 15 + 150);
+  });
+
+  it('infers Kiro built-in system prompts and tool definitions from firstStepContextTokens without inflating conversation share', () => {
+    const events: ParsedSessionEvent[] = [
+      { type: 'user', timestampMs: 1000, content: 'hello', chars: 5, cjkChars: 0 },
+      { type: 'context_usage', timestampMs: 2000, usagePercentage: 2.7 },
+      { type: 'assistant', timestampMs: 3000, operationType: 'Say', content: 'x'.repeat(4000), chars: 4000, cjkChars: 0 },
+      { type: 'context_usage', timestampMs: 4000, usagePercentage: 3.0 },
+    ];
+
+    const analyzer = new ContextCompositionAnalyzer();
+    const result = analyzer.analyze(events, {
+      anchoredTotalTokens: 30_000,
+      firstStepContextTokens: 27_000,
+      externalFixedPrompts: {
+        agentsMdFiles: ['AGENTS.md'],
+        agentsMdChars: 4000,
+        agentsMdCjkChars: 0,
+        steeringFiles: [],
+        steeringChars: 0,
+        steeringCjkChars: 0,
+        skillNames: [],
+        skillChars: 0,
+        skillCjkChars: 0,
+        mcpServerNames: ['fast'],
+        mcpEstimatedTokens: 50,
+      },
+    });
+
+    // Visible fixed = 1000 + 50 = 1050; first step = 27000 => built-in inferred ~25949, clamped to 85% max fixed (25500)
+    expect(result.fixedPromptBreakdown.kiroBuiltIn?.estimatedTokens).toBeGreaterThan(20_000);
+    expect(result.prefixEstimatedTokens).toBeGreaterThan(20_000);
+    expect(result.conversationEstimatedTokens).toBeLessThan(6_000);
   });
 });

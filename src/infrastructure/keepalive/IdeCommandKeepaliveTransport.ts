@@ -12,7 +12,7 @@ export interface VsCodeCommandsLike {
 
 export class IdeCommandKeepaliveTransport implements KeepaliveTransportPort {
   public readonly mode = 'ide-command' as const;
-  public readonly label = 'IDE 原生续温';
+  public readonly label = '';
   public readonly hint =
     '通过 Kiro IDE 原生会话通道静默发送续温短句，共享当前会话视图且无额外进程开销';
   public readonly supportsAutoSend = true;

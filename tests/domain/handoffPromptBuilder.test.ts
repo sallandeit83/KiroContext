@@ -74,6 +74,10 @@ describe('HandoffPromptBuilder', () => {
 
     expect(draft.mode).toBe('cold');
     expect(draft.prompt.length).toBeLessThanOrEqual(2500);
+    expect(draft.prompt).toContain('## 上下文接续包\n');
+    expect(draft.prompt).not.toContain('（纯本地零积分生成）');
+    expect(draft.prompt).toContain('### 末次助手结论\n');
+    expect(draft.prompt).not.toContain('末次助手结论（Say）');
     expect(draft.prompt).toContain(SAMPLE_SESSION.id);
     expect(draft.prompt).toContain('src/domain/CacheEstimator.ts');
     expect(draft.prompt).not.toContain('用户输入 1');
@@ -101,5 +105,42 @@ describe('HandoffPromptBuilder', () => {
     });
 
     expect(draft.prompt.length).toBeLessThanOrEqual(1500);
+  });
+
+  it('filters out agent-generated temporary scripts (ps1, mjs, sql, etc.) and temp files from modifiedFiles', () => {
+    const events: ParsedSessionEvent[] = [
+      { type: 'user', timestampMs: 1, content: '修复订单状态同步', chars: 8, cjkChars: 8 },
+      { type: 'assistant', timestampMs: 2, operationType: 'Say', content: '已完成核心修复。', chars: 8, cjkChars: 8 },
+    ];
+
+    const builder = new HandoffPromptBuilder();
+    const draft = builder.buildCold({
+      session: SAMPLE_SESSION,
+      events,
+      modifiedFiles: [
+        'src/domain/OrderService.ts',
+        'src/infrastructure/OrderRepo.cs',
+        'scripts/verify-fix.ps1',
+        'check-data.mjs',
+        'query_orders.sql',
+        'run_check.bat',
+        'debug.sh',
+        'scratch/probe.ts',
+        'tmp_helper.js',
+        'temp-output.log',
+      ],
+      maxChars: 2500,
+    });
+
+    expect(draft.prompt).toContain('变更文件(2)：src/domain/OrderService.ts, src/infrastructure/OrderRepo.cs');
+    expect(draft.prompt).not.toContain('.ps1');
+    expect(draft.prompt).not.toContain('.mjs');
+    expect(draft.prompt).not.toContain('.sql');
+    expect(draft.prompt).not.toContain('.bat');
+    expect(draft.prompt).not.toContain('.sh');
+    expect(draft.prompt).not.toContain('scratch/probe.ts');
+    expect(draft.prompt).not.toContain('tmp_helper.js');
+    expect(draft.prompt).not.toContain('temp-output.log');
+    expect(draft.stats.modifiedFileCount).toBe(2);
   });
 });

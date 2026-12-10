@@ -43,7 +43,13 @@ function buildFixedPromptTooltip(
 
   if (b.systemPrefix.estimatedTokens > 0) {
     lines.push(
-      `• 系统前缀/环境基线：~${formatTokensCompact(b.systemPrefix.estimatedTokens)} tok`,
+      `• 系统前缀（session_start）：~${formatTokensCompact(b.systemPrefix.estimatedTokens)} tok`,
+    );
+  }
+
+  if (b.kiroBuiltIn && b.kiroBuiltIn.estimatedTokens > 0) {
+    lines.push(
+      `• Kiro 内置提示词与工具（推算）：~${formatTokensCompact(b.kiroBuiltIn.estimatedTokens)} tok`,
     );
   }
 
@@ -56,6 +62,9 @@ function buildCategoryTooltip(
 ): string {
   if (slice.key === 'projectPrompts') {
     return buildFixedPromptTooltip(slice, composition.fixedPromptBreakdown);
+  }
+  if (slice.key === 'reasoning') {
+    return `${slice.label}：占已用上下文 ${slice.percentage.toFixed(1)}% (~${formatTokensCompact(slice.estimatedTokens)} tok，按日志记录文本估算，若仅存摘要则实际占比可能更高)`;
   }
   return `${slice.label}：占已用上下文 ${slice.percentage.toFixed(1)}% (~${formatTokensCompact(slice.estimatedTokens)} tok)`;
 }

@@ -1,3 +1,4 @@
+import { resolveLiveActivityPhase } from '../domain/models/TurnMetric';
 import type {
   HostToWebviewMessage,
   SidebarViewModel,
@@ -10,6 +11,7 @@ import { renderMcpBar } from './renderers/mcpBar';
 import { renderTtlCard } from './renderers/ttlCard';
 import { renderTurnStrip } from './renderers/turnStrip';
 import { escapeHtml } from './utils/formatters';
+import { captureScrollPositions, restoreScrollPositions } from './utils/scrollPreserver';
 
 declare function acquireVsCodeApi(): {
   postMessage(message: WebviewToHostMessage): void;
@@ -21,8 +23,11 @@ const vscodeApi = acquireVsCodeApi();
 const rootEl = document.getElementById('app')!;
 
 let currentVm: SidebarViewModel | null = null;
+let lastRenderedPrimaryMode: 'warm' | 'cold' | null = null;
 let toastState: { level: 'info' | 'warn' | 'error'; text: string } | null = null;
 let toastTimer: number | null = null;
+
+const PRESERVED_SCROLL_SELECTORS = ['.kc-preview-pre'] as const;
 
 let handoffUi: HandoffUiState = {
   warmOutputPath: '',
@@ -75,18 +80,48 @@ function renderTopBar(vm: SidebarViewModel): string {
 </header>`;
 }
 
+function buildEffectiveVm(vm: SidebarViewModel, nowMs: number): {
+  effectiveVm: SidebarViewModel;
+  liveRemainingSec: number;
+  primaryMode: 'warm' | 'cold';
+} {
+  const liveRemainingSec = computeLiveRemainingSec(vm);
+  const liveActivityPhase = vm.ttl
+    ? resolveLiveActivityPhase(vm.ttl.activityPhase, vm.ttl.lastActivityAtMs, nowMs)
+    : 'idle';
+  const primaryMode: 'warm' | 'cold' =
+    liveActivityPhase === 'llm_streaming' || liveRemainingSec > 0 ? 'warm' : 'cold';
+
+  const effectiveVm: SidebarViewModel = {
+    ...vm,
+    ttl: vm.ttl
+      ? {
+          ...vm.ttl,
+          activityPhase: liveActivityPhase,
+        }
+      : undefined,
+    handoff: {
+      ...vm.handoff,
+      primaryMode,
+    },
+  };
+
+  return { effectiveVm, liveRemainingSec, primaryMode };
+}
+
 function render(): void {
   if (!currentVm) {
     return;
   }
   const vm = currentVm;
-  const liveRemainingSec = computeLiveRemainingSec(vm);
+  const savedScroll = captureScrollPositions(rootEl, PRESERVED_SCROLL_SELECTORS);
 
   const toastHtml = toastState
     ? `<div class="kc-toast kc-toast-${toastState.level}">${escapeHtml(toastState.text)}</div>`
     : '';
 
   if (!vm.hasSession) {
+    lastRenderedPrimaryMode = null;
     rootEl.innerHTML = [
       renderTopBar(vm),
       toastHtml,
@@ -100,26 +135,24 @@ function render(): void {
     return;
   }
 
-  const effectiveVm: SidebarViewModel = {
-    ...vm,
-    handoff: {
-      ...vm.handoff,
-      primaryMode: liveRemainingSec > 0 ? 'warm' : 'cold',
-    },
-  };
+  const { effectiveVm, liveRemainingSec, primaryMode } = buildEffectiveVm(vm, Date.now());
+  lastRenderedPrimaryMode = primaryMode;
+
+  const showCalibratedTurnStrip = !effectiveVm.kpi?.isEstimated;
 
   rootEl.innerHTML = [
     renderTopBar(effectiveVm),
     toastHtml,
-    renderTtlCard(effectiveVm, liveRemainingSec),
+    `<div id="kc-ttl-slot" style="display:contents">${renderTtlCard(effectiveVm, liveRemainingSec)}</div>`,
     renderCompositionBar(effectiveVm.composition, effectiveVm.contextPct),
-    renderTurnStrip(effectiveVm.recentTurns, effectiveVm.missAttribution),
+    showCalibratedTurnStrip ? renderTurnStrip(effectiveVm.recentTurns, effectiveVm.missAttribution) : '',
     renderKeepaliveBar(effectiveVm),
     renderHandoffBox(effectiveVm, handoffUi),
     renderMcpBar(effectiveVm.mcpStatus),
   ].join('');
 
   bindEvents();
+  restoreScrollPositions(rootEl, savedScroll);
 }
 
 function bindEvents(): void {
@@ -232,9 +265,16 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
   }
 });
 
-// Smooth 1-second TTL ticker without losing input focus
+// Smooth 1-second TTL ticker: patch only the TTL slot when layout mode is unchanged
+// so scrollable previews, text selections, and form controls are never disrupted.
 window.setInterval(() => {
   if (!currentVm?.hasSession || !currentVm.ttl || currentVm.ttl.lastLlmAtMs === null) {
+    return;
+  }
+  const { effectiveVm, liveRemainingSec, primaryMode } = buildEffectiveVm(currentVm, Date.now());
+  const ttlSlot = document.getElementById('kc-ttl-slot');
+  if (ttlSlot && primaryMode === lastRenderedPrimaryMode) {
+    ttlSlot.innerHTML = renderTtlCard(effectiveVm, liveRemainingSec);
     return;
   }
   const activeEl = document.activeElement;

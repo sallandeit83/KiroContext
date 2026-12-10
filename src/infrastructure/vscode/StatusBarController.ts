@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { LlmActivityPhase } from '../../domain/models/TurnMetric';
 import type { TtlHealthStatus } from '../../domain/value-objects/TtlWindow';
 
 function formatMinSec(sec: number): string {
@@ -31,9 +32,17 @@ export class StatusBarController implements vscode.Disposable {
     readonly health: TtlHealthStatus;
     readonly contextPct: number;
     readonly keepaliveEnabled: boolean;
+    readonly activityPhase?: LlmActivityPhase;
   }): void {
     const ctxText = `${params.contextPct.toFixed(1)}%`;
     const kaBadge = params.keepaliveEnabled ? ' · KA' : '';
+
+    if (params.activityPhase === 'llm_streaming') {
+      this.item.text = `$(sync~spin) 响应中 · 缓存活跃 | Ctx ${ctxText}${kaBadge}`;
+      this.item.backgroundColor = undefined;
+      this.item.tooltip = `KiroContext · ${params.title}\n状态: 模型响应中（缓存已激活，完成后重新计倒计时）\n上下文占用: ${ctxText}\n点击打开侧边栏`;
+      return;
+    }
 
     if (params.health === 'expired') {
       this.item.text = `$(circle-slash) TTL 已过期 | Ctx ${ctxText}${kaBadge}`;

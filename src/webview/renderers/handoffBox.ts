@@ -24,7 +24,7 @@ export function renderHandoffBox(vm: SidebarViewModel, ui: HandoffUiState): stri
 <section class="kc-card">
   <div class="kc-card-header">
     <span class="kc-title">手动 Handoff (一键复制)</span>
-    <span class="kc-muted">${isWarmPrimary ? '温热态推荐交接' : '过期态推荐本地接续'}</span>
+    <span class="kc-muted">${isWarmPrimary ? '温热态推荐交接' : '过期态推荐新会话接续'}</span>
   </div>
 
   <div class="kc-handoff-group">

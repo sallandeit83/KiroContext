@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import type { ExternalFixedPromptStats } from '../../domain/models/ContextComposition';
 import { countCjkChars } from '../../domain/services/TokenEstimator';
 
-// Kiro v1.6.8 uses deferred MCP tool loading (tool_load): uninvoked enabled servers only
-// contribute a lightweight catalog stub (~15 tokens/server) instead of full tool schemas.
-const ESTIMATED_TOKENS_PER_DEFERRED_MCP_INDEX = 15;
+// Kiro v1.6.8 uses deferred MCP tool loading (tool_load): uninvoked enabled servers
+// contribute tool catalog stubs (~50 tokens/server average across multi-tool servers).
+const ESTIMATED_TOKENS_PER_DEFERRED_MCP_INDEX = 50;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

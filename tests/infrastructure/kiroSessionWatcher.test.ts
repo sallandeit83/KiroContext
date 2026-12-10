@@ -51,4 +51,47 @@ describe('KiroSessionWatcher', () => {
 
     watcher.dispose();
   });
+
+  it('notifies onMetaChange when session.json changes even without messages.jsonl updates', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kiro-watcher-meta-'));
+    tempDirs.push(dir);
+    const messagesPath = join(dir, 'messages.jsonl');
+    const metaPath = join(dir, 'session.json');
+
+    writeFileSync(messagesPath, '', 'utf8');
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ id: 'sess_1', title: 'New Session', modelId: 'claude-opus-5.5' }),
+      'utf8',
+    );
+
+    const watcher = new KiroSessionWatcher();
+    watcher.attach(messagesPath, metaPath);
+
+    let metaChanges = 0;
+    watcher.startWatching(
+      () => {},
+      30,
+      80,
+      () => {
+        metaChanges += 1;
+      },
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    writeFileSync(
+      metaPath,
+      JSON.stringify({
+        id: 'sess_1',
+        title: 'Renamed Session',
+        modelId: 'claude-sonnet-5.5',
+      }),
+      'utf8',
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(metaChanges).toBeGreaterThanOrEqual(1);
+
+    watcher.dispose();
+  });
 });

@@ -27,6 +27,7 @@ describe('IdeCommandKeepaliveTransport', () => {
       executeCommand,
     });
 
+    expect(transport.label).toBe('');
     const result = await transport.send('sess_abc', '仅回复 OK');
     expect(result.ok).toBe(true);
     expect(result.mode).toBe('ide-command');

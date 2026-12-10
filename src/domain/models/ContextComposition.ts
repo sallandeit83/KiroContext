@@ -62,6 +62,9 @@ export interface FixedPromptBreakdown {
     readonly chars: number;
     readonly estimatedTokens: number;
   };
+  readonly kiroBuiltIn?: {
+    readonly estimatedTokens: number;
+  };
 }
 
 export interface ContextComposition {

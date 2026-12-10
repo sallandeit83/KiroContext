@@ -67,7 +67,7 @@ function renderMissAttribution(missAttribution?: CacheMissAttributionSummary): s
     ${renderCauseSpan('TTL过期', c.ttl_idle_expiry, '两轮间隔超过当前生效 TTL')}
     ${renderCauseSpan('压缩', c.compaction_or_truncation, '上下文显著回落或触发摘要压缩')}
     ${renderCauseSpan('切模型', c.model_switch, '会话中切换了推理模型')}
-    ${renderCauseSpan('系统注入', c.system_injection, '会话中动态注入 Steering / Hook / 系统提示')}
+    ${renderCauseSpan('系统注入', c.system_injection, '会话中动态注入 Steering / Hook / 系统提示（多数末尾追加不会失效，仅作备选线索）')}
     ${renderCauseSpan('多模态', c.multimodal_media, '用户输入或工具结果携带图片等多模态媒体')}
     ${driftSpan}
   </div>`;
@@ -107,7 +107,7 @@ export function renderTurnStrip(
       const gapText = turn.stepGapSec !== null ? formatDurationSec(turn.stepGapSec) : '首轮';
       const causeLabel = formatTurnMissCause(turn);
       const tooltipLines = [
-        `轮次 #${turn.turnIndex} · ${VERDICT_LABEL[turn.verdict]}`,
+        `第 #${turn.turnIndex} 次调用 · ${VERDICT_LABEL[turn.verdict]}`,
         `间隔 Δt: ${gapText}`,
         `上下文: ${turn.contextPct.toFixed(1)}%`,
         `积分 Δ: ${turn.deltaCredit.toFixed(3)} cr`,
@@ -124,7 +124,7 @@ export function renderTurnStrip(
   return `
 <section class="kc-card">
   <div class="kc-card-header">
-    <span class="kc-title">近 15 轮缓存命中</span>
+    <span class="kc-title">近 15 次调用缓存命中</span>
     <span class="kc-turn-legend">
       <span class="kc-leg-hit">■</span>命中
       <span class="kc-leg-partial">■</span>部分

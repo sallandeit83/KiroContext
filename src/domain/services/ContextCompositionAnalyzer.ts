@@ -41,6 +41,7 @@ interface StoredDoc {
 
 export interface CompositionAnalyzeOptions {
   readonly anchoredTotalTokens?: number;
+  readonly firstStepContextTokens?: number;
   readonly externalFixedPrompts?: ExternalFixedPromptStats;
 }
 
@@ -88,6 +89,9 @@ export class ContextCompositionAnalyzer {
     const loadedMcpServers = new Set<string>();
     let basePrefixChars = 0;
     let basePrefixCjk = 0;
+    let firstStepSeen = false;
+    let firstStepConvChars = 0;
+    let firstStepConvCjk = 0;
 
     const recordSteeringDoc = (doc: {
       readonly id: string;
@@ -127,6 +131,10 @@ export class ContextCompositionAnalyzer {
         case 'user': {
           convBuckets.userInput.chars += event.chars;
           convBuckets.userInput.cjkChars += event.cjkChars;
+          if (!firstStepSeen) {
+            firstStepConvChars += event.chars;
+            firstStepConvCjk += event.cjkChars;
+          }
           break;
         }
         case 'assistant': {
@@ -134,17 +142,25 @@ export class ContextCompositionAnalyzer {
             event.operationType === 'Reasoning' ? convBuckets.reasoning : convBuckets.assistantSay;
           target.chars += event.chars;
           target.cjkChars += event.cjkChars;
+          if (!firstStepSeen) {
+            firstStepConvChars += event.chars;
+            firstStepConvCjk += event.cjkChars;
+          }
           break;
         }
         case 'tool_call': {
           if (event.toolCallId) {
             toolNameByCallId.set(event.toolCallId, event.toolName);
           }
-          if (event.toolOrigin === 'client' && event.serverName) {
+          if (event.serverName && event.serverName.trim()) {
             loadedMcpServers.add(event.serverName.trim().toLowerCase());
           }
           convBuckets.toolCall.chars += event.argsChars;
           convBuckets.toolCall.cjkChars += event.argsCjkChars;
+          if (!firstStepSeen) {
+            firstStepConvChars += event.argsChars;
+            firstStepConvCjk += event.argsCjkChars;
+          }
           break;
         }
         case 'tool_result': {
@@ -154,6 +170,16 @@ export class ContextCompositionAnalyzer {
             : convBuckets.toolOutput;
           target.chars += event.chars;
           target.cjkChars += event.cjkChars;
+          if (!firstStepSeen) {
+            firstStepConvChars += event.chars;
+            firstStepConvCjk += event.cjkChars;
+          }
+          break;
+        }
+        case 'context_usage': {
+          if (event.usagePercentage > 0) {
+            firstStepSeen = true;
+          }
           break;
         }
         default:
@@ -227,8 +253,17 @@ export class ContextCompositionAnalyzer {
     const rawSteeringTokens = estimateTokensFromCounts(steeringChars, steeringCjk);
     const rawSkillTokens = estimateTokensFromCounts(skillChars, skillCjk);
     const rawSystemPrefixTokens = estimateTokensFromCounts(basePrefixChars, basePrefixCjk);
-    const rawFixedTokens =
+    const rawVisibleFixedTokens =
       rawAgentsTokens + rawSteeringTokens + rawSkillTokens + rawMcpTokens + rawSystemPrefixTokens;
+
+    const firstStepTokens = options?.firstStepContextTokens;
+    const firstStepConvEst = estimateTokensFromCounts(firstStepConvChars, firstStepConvCjk);
+    const rawKiroBuiltInTokens =
+      firstStepTokens !== undefined && Number.isFinite(firstStepTokens) && firstStepTokens > 0
+        ? Math.max(0, Math.round(firstStepTokens - rawVisibleFixedTokens - firstStepConvEst))
+        : 0;
+
+    const rawFixedTokens = rawVisibleFixedTokens + rawKiroBuiltInTokens;
 
     const prefixChars = agentsChars + steeringChars + skillChars + basePrefixChars;
 
@@ -246,10 +281,43 @@ export class ContextCompositionAnalyzer {
 
     // Anchor ONLY to USED context tokens; keep fixed prompts uncompacted unless exceeding 85% of used window
     const anchored = options?.anchoredTotalTokens;
+    const hasAnchoredUsage = anchored !== undefined && Number.isFinite(anchored) && anchored > 0;
+    const hasActiveContext = rawConvTotalTokens > 0 || conversationChars > 0 || hasAnchoredUsage;
+
+    if (!hasActiveContext) {
+      return {
+        prefixChars: 0,
+        prefixEstimatedTokens: 0,
+        conversationChars: 0,
+        conversationEstimatedTokens: 0,
+        totalEstimatedTokens: 0,
+        highestCategory: null,
+        fixedPromptBreakdown: {
+          agentsMd: { files: [], chars: 0, estimatedTokens: 0 },
+          steering: { files: [], chars: 0, estimatedTokens: 0 },
+          skills: { names: [], chars: 0, estimatedTokens: 0 },
+          mcp: {
+            enabledServerCount: 0,
+            loadedServerCount: 0,
+            serverNames: [],
+            estimatedTokens: 0,
+          },
+          systemPrefix: { chars: 0, estimatedTokens: 0 },
+        },
+        categories: CATEGORY_META.map(({ key, label }) => ({
+          key,
+          label,
+          chars: 0,
+          estimatedTokens: 0,
+          percentage: 0,
+        })),
+      };
+    }
+
     let fixedScale = 1;
     let convScale = 1;
 
-    if (anchored !== undefined && Number.isFinite(anchored) && anchored > 0) {
+    if (hasAnchoredUsage) {
       if (rawConvTotalTokens === 0 && rawFixedTokens > 0) {
         fixedScale = anchored / rawFixedTokens;
       } else if (rawFixedTokens > 0 && rawConvTotalTokens > 0) {
@@ -268,8 +336,14 @@ export class ContextCompositionAnalyzer {
     const skillTokens = Math.round(rawSkillTokens * fixedScale);
     const mcpTokens = Math.round(rawMcpTokens * fixedScale);
     const systemPrefixTokens = Math.round(rawSystemPrefixTokens * fixedScale);
+    const kiroBuiltInTokens = Math.round(rawKiroBuiltInTokens * fixedScale);
     const projectPromptsTokens =
-      agentsTokens + steeringTokens + skillTokens + mcpTokens + systemPrefixTokens;
+      agentsTokens +
+      steeringTokens +
+      skillTokens +
+      mcpTokens +
+      systemPrefixTokens +
+      kiroBuiltInTokens;
 
     const fixedPromptBreakdown: FixedPromptBreakdown = {
       agentsMd: { files: agentsFiles, chars: agentsChars, estimatedTokens: agentsTokens },
@@ -282,6 +356,7 @@ export class ContextCompositionAnalyzer {
         estimatedTokens: mcpTokens,
       },
       systemPrefix: { chars: basePrefixChars, estimatedTokens: systemPrefixTokens },
+      ...(kiroBuiltInTokens > 0 ? { kiroBuiltIn: { estimatedTokens: kiroBuiltInTokens } } : {}),
     };
 
     const tokensByKey: Record<CompositionCategoryKey, number> = {

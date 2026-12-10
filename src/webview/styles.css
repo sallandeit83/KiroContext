@@ -165,15 +165,28 @@ body {
 }
 
 .kc-health-safe { background: var(--kc-good); }
+.kc-health-streaming {
+  background: var(--kc-good);
+  animation: kc-ttl-pulse 1.8s ease-in-out infinite;
+}
 .kc-health-warn { background: var(--kc-warn); }
 .kc-health-danger { background: var(--kc-bad); }
 .kc-health-expired { background: var(--kc-cold); width: 100% !important; opacity: 0.45; }
+
+@keyframes kc-ttl-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
 
 .kc-kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 5px;
   margin-top: 2px;
+}
+
+.kc-kpi-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .kc-kpi {
@@ -464,6 +477,7 @@ body {
   margin: 0;
   max-height: 180px;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 10.5px;

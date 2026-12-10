@@ -151,9 +151,9 @@ describe('Webview renderers', () => {
     expect(ttlHtml).toContain('缓存节省');
     expect(ttlHtml).not.toContain('估算节省');
     expect(ttlHtml).not.toContain('缓存命中率');
-    expect(ttlHtml).toContain('缓存命中与无缓存扣减比例 1:3.5');
-    expect(ttlHtml).toContain('共 3 轮');
-    expect(ttlHtml).toContain('总计 3 轮（命中 2 · 部分 0 · 失效 0 · 首轮 1）');
+    expect(ttlHtml).toContain('相对无缓存估算 · 缓存命中与无缓存扣减比例 1:3.5');
+    expect(ttlHtml).toContain('共 3 次调用');
+    expect(ttlHtml).toContain('总计 3 次调用（命中 2 · 部分 0 · 失效 0 · 首轮 1）');
 
     const compHtml = renderCompositionBar(warmVm.composition, warmVm.contextPct);
     expect(compHtml).toContain('项目固定提示词');
@@ -185,6 +185,8 @@ describe('Webview renderers', () => {
       previewCharCount: 0,
     });
     expect(coldHandoffHtml).toContain('id="kc-copy-cold" class="kc-btn kc-btn-primary');
+    expect(coldHandoffHtml).toContain('过期态推荐新会话接续');
+    expect(coldHandoffHtml).not.toContain('过期态推荐本地接续');
 
     const kaHtml = renderKeepaliveBar(warmVm);
     expect(kaHtml).toContain('id="kc-ka-toggle"');
@@ -192,6 +194,8 @@ describe('Webview renderers', () => {
     expect(kaHtml).toContain('自动保活');
     expect(kaHtml).toContain('过期前提醒');
     expect(kaHtml).toContain('仅弹窗提醒');
+    expect(kaHtml).toContain('单次保活 ~0.86 cr · 失效重填 ~3.02 cr');
+    expect(kaHtml).toContain('净多花 ~2.15 cr');
     expect(kaHtml).not.toContain('Phase 1');
     expect(kaHtml).not.toContain('强提醒降级');
   });
@@ -203,7 +207,7 @@ describe('Webview renderers', () => {
       keepalive: {
         ...vm.keepalive,
         autoSendSupported: true,
-        transportLabel: 'IDE 原生续温',
+        transportLabel: '',
         transportHint: '通过 Kiro IDE 原生会话通道静默发送续温短句',
       },
       mcpStatus: {
@@ -225,7 +229,8 @@ describe('Webview renderers', () => {
     };
 
     const kaHtml = renderKeepaliveBar(activeVm);
-    expect(kaHtml).toContain('IDE 原生续温');
+    expect(kaHtml).not.toContain('IDE 原生续温');
+    expect(kaHtml).not.toContain('class="kc-badge');
     expect(kaHtml).toContain('已保活 1 / 3');
     expect(kaHtml).not.toContain('id="kc-ka-toggle"  disabled');
 
@@ -316,5 +321,102 @@ describe('Webview renderers', () => {
     expect(html).toContain('归因: 原因未定（全冷）');
     expect(html).not.toContain('依据:');
     expect(html).toContain('检测到 1 次短间隔（最短 37s）全冷未命中；短间隔轮次仍有热命中，疑似服务端缓存悬崖/路由抖动');
+  });
+
+  it('renders streaming active bar during llm_streaming and keeps countdown with tool badge during tool_running', () => {
+    const baseVm = makeVm('warm');
+    const streamingVm: SidebarViewModel = {
+      ...baseVm,
+      ttl: {
+        ...baseVm.ttl!,
+        activityPhase: 'llm_streaming',
+      },
+    };
+    const streamingHtml = renderTtlCard(streamingVm, 15);
+    expect(streamingHtml).toContain('模型响应中 · 缓存活跃');
+    expect(streamingHtml).toContain('kc-health-streaming');
+    expect(streamingHtml).toContain('width: 100.0%');
+    expect(streamingHtml).not.toContain('kc-health-danger');
+
+    const toolVm: SidebarViewModel = {
+      ...baseVm,
+      ttl: {
+        ...baseVm.ttl!,
+        activityPhase: 'tool_running',
+      },
+    };
+    const toolHtml = renderTtlCard(toolVm, 85);
+    expect(toolHtml).toContain('工具执行中');
+    expect(toolHtml).toContain('预计 1:25 / 5:00');
+    expect(toolHtml).toContain('kc-health-warn');
+  });
+
+  it('hides inaccurate pricing metrics (1:3.5, 缓存节省, 重填浪费, keepalive cost) for uncalibrated models', () => {
+    const baseVm = makeVm('warm');
+    const uncalibratedVm: SidebarViewModel = {
+      ...baseVm,
+      activeSession: {
+        ...baseVm.activeSession!,
+        modelId: 'auto',
+        modelDisplay: 'Auto',
+      },
+      kpi: {
+        ...baseVm.kpi!,
+        isEstimated: true,
+        pricingBasis: {
+          ...baseVm.kpi!.pricingBasis,
+          modelId: 'auto',
+          coldToWarmMultiplier: 3.57,
+        },
+      },
+    };
+
+    const ttlHtml = renderTtlCard(uncalibratedVm, 180);
+    expect(ttlHtml).not.toContain('缓存节省');
+    expect(ttlHtml).not.toContain('重填浪费');
+    expect(ttlHtml).not.toContain('1:3.');
+    expect(ttlHtml).toContain('调用次数');
+    expect(ttlHtml).toContain('3 次');
+    expect(ttlHtml).toContain('4.50 cr');
+    expect(ttlHtml).toContain('Sonnet 5.5');
+
+    const kaHtml = renderKeepaliveBar(uncalibratedVm);
+    expect(kaHtml).not.toContain('单次保活');
+    expect(kaHtml).not.toContain('失效重填');
+  });
+
+  it('renders empty bar and 0 tok for empty new session composition', () => {
+    const emptyCompHtml = renderCompositionBar(
+      {
+        prefixChars: 0,
+        prefixEstimatedTokens: 0,
+        conversationChars: 0,
+        conversationEstimatedTokens: 0,
+        totalEstimatedTokens: 0,
+        highestCategory: null,
+        fixedPromptBreakdown: {
+          agentsMd: { files: [], chars: 0, estimatedTokens: 0 },
+          steering: { files: [], chars: 0, estimatedTokens: 0 },
+          skills: { names: [], chars: 0, estimatedTokens: 0 },
+          mcp: { enabledServerCount: 0, loadedServerCount: 0, serverNames: [], estimatedTokens: 0 },
+          systemPrefix: { chars: 0, estimatedTokens: 0 },
+        },
+        categories: [
+          { key: 'projectPrompts', label: '项目固定提示词', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'reasoning', label: '思考链', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'fileRead', label: '文件读取', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'toolOutput', label: '工具输出', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'assistantSay', label: '助手回复', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'userInput', label: '用户输入', chars: 0, estimatedTokens: 0, percentage: 0 },
+          { key: 'toolCall', label: '工具调用', chars: 0, estimatedTokens: 0, percentage: 0 },
+        ],
+      },
+      0,
+    );
+
+    expect(emptyCompHtml).toContain('等待对话事件');
+    expect(emptyCompHtml).toContain('约 0 tok（对话 0 + 固定提示词 0）');
+    expect(emptyCompHtml).toContain('kc-stack-empty');
+    expect(emptyCompHtml).not.toContain('kc-stack-seg');
   });
 });
