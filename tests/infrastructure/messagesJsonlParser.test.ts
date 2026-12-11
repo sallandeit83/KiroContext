@@ -237,4 +237,140 @@ describe('MessagesJsonlParser', () => {
       expect(events[1].editedFilePaths).toBeUndefined();
     }
   });
+
+  it('parses effortLevel from session_metadata and assistant payload when present', () => {
+    const lines = [
+      JSON.stringify({
+        id: 'eff-1',
+        timestamp: '2026-12-10T08:48:10.000Z',
+        payload: {
+          type: 'session_metadata',
+          key: 'effortLevel',
+          value: 'Medium',
+        },
+      }),
+      JSON.stringify({
+        id: 'eff-2',
+        timestamp: '2026-12-10T08:48:20.000Z',
+        payload: {
+          type: 'assistant',
+          operationType: 'Say',
+          content: 'OK',
+          effortLevel: 'low',
+        },
+      }),
+    ].join('\n');
+
+    const parser = new MessagesJsonlParser();
+    const events = [...parser.feedChunk(lines), ...parser.flush()];
+
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      type: 'effort_level_change',
+      effortLevel: 'medium',
+    });
+    expect(events[1]).toMatchObject({
+      type: 'assistant',
+      operationType: 'Say',
+      effortLevel: 'low',
+    });
+  });
+
+  it('parses displayError metadata, pending_interaction/interaction_resolved, executionId, and session_event status', () => {
+    const lines = [
+      JSON.stringify({
+        id: 'ts-err',
+        timestamp: '2026-12-10T03:57:00.000Z',
+        payload: { type: 'turn_start', executionId: 'exec-err-1', turnId: 'exec-err-1' },
+      }),
+      JSON.stringify({
+        id: 'pi-1',
+        timestamp: '2026-12-10T03:57:10.000Z',
+        payload: {
+          type: 'pending_interaction',
+          interactionType: 'tool_approval',
+          toolCallId: 'tc-approve-1',
+        },
+      }),
+      JSON.stringify({
+        id: 'ir-1',
+        timestamp: '2026-12-10T03:57:15.000Z',
+        payload: {
+          type: 'interaction_resolved',
+          toolCallId: 'tc-approve-1',
+        },
+      }),
+      JSON.stringify({
+        id: 'de-1',
+        timestamp: '2026-12-10T03:57:44.764Z',
+        payload: {
+          type: 'session_metadata',
+          key: 'displayError',
+          executionId: 'exec-err-1',
+          value: {
+            message: 'Claude Opus 5.5 is experiencing high traffic. Try again, or select another model.',
+            errorType: 'ModelThrottleError',
+            retryErrorType: 'THROTTLING',
+          },
+        },
+      }),
+      JSON.stringify({
+        id: 'se-fail',
+        timestamp: '2026-12-10T03:57:44.772Z',
+        payload: {
+          type: 'session_event',
+          category: 'session_pause',
+          context: {
+            executionId: 'exec-err-1',
+            turnId: 'exec-err-1',
+            status: 'failed',
+          },
+        },
+      }),
+      JSON.stringify({
+        id: 'te-fail',
+        timestamp: '2026-12-10T03:57:44.764Z',
+        payload: {
+          type: 'turn_end',
+          stopReason: 'error',
+          executionId: 'exec-err-1',
+          turnId: 'exec-err-1',
+          boundarySource: 'observed',
+        },
+      }),
+    ].join('\n');
+
+    const parser = new MessagesJsonlParser();
+    const events = [...parser.feedChunk(lines), ...parser.flush()];
+
+    expect(events).toHaveLength(6);
+    expect(events[0]).toMatchObject({ type: 'turn_start', executionId: 'exec-err-1' });
+    expect(events[1]).toMatchObject({
+      type: 'pending_interaction',
+      interactionType: 'tool_approval',
+      toolCallId: 'tc-approve-1',
+    });
+    expect(events[2]).toMatchObject({
+      type: 'interaction_resolved',
+      toolCallId: 'tc-approve-1',
+    });
+    expect(events[3]).toMatchObject({
+      type: 'display_error',
+      executionId: 'exec-err-1',
+      errorType: 'ModelThrottleError',
+      retryErrorType: 'THROTTLING',
+      message: 'Claude Opus 5.5 is experiencing high traffic. Try again, or select another model.',
+    });
+    expect(events[4]).toMatchObject({
+      type: 'session_event',
+      category: 'session_pause',
+      executionId: 'exec-err-1',
+      status: 'failed',
+    });
+    expect(events[5]).toMatchObject({
+      type: 'turn_end',
+      stopReason: 'error',
+      executionId: 'exec-err-1',
+    });
+  });
 });

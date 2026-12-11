@@ -4,6 +4,7 @@ export type CacheMissCause =
   | 'ttl_idle_expiry'
   | 'compaction_or_truncation'
   | 'model_switch'
+  | 'effort_change'
   | 'system_injection'
   | 'multimodal_media'
   | 'prefix_drift';
@@ -14,6 +15,7 @@ export type ShortGapColdAttribution = 'none' | 'server_cliff_likely' | 'unknown'
 
 export interface TurnStepSignals {
   readonly modelSwitched: boolean;
+  readonly effortChanged: boolean;
   readonly hasCompaction: boolean;
   readonly hasMultimodalMedia: boolean;
   readonly hasSystemInjection: boolean;
@@ -23,6 +25,7 @@ export interface CacheMissCauseCounts {
   readonly ttl_idle_expiry: number;
   readonly compaction_or_truncation: number;
   readonly model_switch: number;
+  readonly effort_change: number;
   readonly system_injection: number;
   readonly multimodal_media: number;
   readonly prefix_drift: number;
@@ -54,6 +57,7 @@ export interface TurnMetric {
   readonly turnIndex: number;
   readonly timestampMs: number;
   readonly stepGapSec: number | null;
+  readonly calibrationGapSec?: number | null;
   readonly prevContextPct: number;
   readonly contextPct: number;
   readonly deltaCredit: number;

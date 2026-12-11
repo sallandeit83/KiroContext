@@ -2,7 +2,7 @@
   "name": "kiro-context",
   "displayName": "Kiro Context",
   "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "publisher": "kiro-context-local",
   "license": "MIT",
   "engines": {
@@ -101,6 +101,25 @@
           "type": "string",
           "default": "仅回复 OK 以保持上下文缓存热度，请勿调用任何工具或修改任何内容。",
           "description": "续温短句文案（保活与一键复制使用）"
+        },
+        "kiroContext.autoRetryMaxCount": {
+          "type": "number",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "异常中断连续自动继续最大重试次数上限（恢复正常回合后自动归零）"
+        },
+        "kiroContext.autoRetryDelaySec": {
+          "type": "number",
+          "default": 5,
+          "minimum": 3,
+          "maximum": 60,
+          "description": "检测到会话异常中断后自动发送 continue 前的基础等待秒数（限流类最低 15 秒并指数退避）"
+        },
+        "kiroContext.autoRetryPromptText": {
+          "type": "string",
+          "default": "continue",
+          "description": "检测到会话异常中断后自动发送的继续指令文本"
         }
       }
     }

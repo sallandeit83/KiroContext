@@ -17,6 +17,7 @@ const MISS_CAUSE_LABEL: Record<CacheMissCause, string> = {
   ttl_idle_expiry: 'TTL过期',
   compaction_or_truncation: '压缩',
   model_switch: '切模型',
+  effort_change: '思考强度',
   system_injection: '系统注入',
   multimodal_media: '多模态',
   prefix_drift: '原因未定',
@@ -67,6 +68,7 @@ function renderMissAttribution(missAttribution?: CacheMissAttributionSummary): s
     ${renderCauseSpan('TTL过期', c.ttl_idle_expiry, '两轮间隔超过当前生效 TTL')}
     ${renderCauseSpan('压缩', c.compaction_or_truncation, '上下文显著回落或触发摘要压缩')}
     ${renderCauseSpan('切模型', c.model_switch, '会话中切换了推理模型')}
+    ${renderCauseSpan('思考强度', c.effort_change, '会话中修改了思考强度（effortLevel），会导致提示词缓存失效')}
     ${renderCauseSpan('系统注入', c.system_injection, '会话中动态注入 Steering / Hook / 系统提示（多数末尾追加不会失效，仅作备选线索）')}
     ${renderCauseSpan('多模态', c.multimodal_media, '用户输入或工具结果携带图片等多模态媒体')}
     ${driftSpan}

@@ -12,11 +12,14 @@ import { ModelPricingRegistry, type ModelPricingProfile } from './ModelPricingRe
 
 interface RawLlmStep {
   timestampMs: number;
+  requestStartMs?: number;
   mainCredit: number;
   contextPct: number;
   outputChars: number;
   reasoningModelId?: string;
   noteModelName?: string;
+  effortLevel?: string;
+  hasEffortChange: boolean;
   hasCompaction: boolean;
   hasMultimodalMedia: boolean;
   hasSystemInjection: boolean;
@@ -236,18 +239,38 @@ export class CacheEstimator {
     let lastMainCredit: number | null = null;
     let pendingReasoningModelId: string | undefined;
     let pendingNoteModelName: string | undefined;
+    let pendingEffortLevel: string | undefined;
+    let pendingEffortChange = false;
     let pendingCompaction = false;
     let pendingMultimodalMedia = false;
     let pendingSystemInjection = false;
+    let pendingRequestStartMs: number | undefined;
+    let nextStepRequestStartMs: number | undefined;
+    let hasSeenCurrentStepOutput = false;
+
+    const recordRequestTrigger = (ts: number) => {
+      if (ts > 0 && (pendingRequestStartMs === undefined || ts > pendingRequestStartMs)) {
+        pendingRequestStartMs = ts;
+      }
+    };
+
+    const recordNextStepTrigger = (ts: number) => {
+      if (ts > 0 && (nextStepRequestStartMs === undefined || ts > nextStepRequestStartMs)) {
+        nextStepRequestStartMs = ts;
+      }
+    };
 
     const flushStep = (timestampMs: number, mainCredit: number, contextPct: number) => {
       steps.push({
         timestampMs,
+        requestStartMs: pendingRequestStartMs,
         mainCredit,
         contextPct,
         outputChars: pendingOutputChars,
         reasoningModelId: pendingReasoningModelId,
         noteModelName: pendingNoteModelName,
+        effortLevel: pendingEffortLevel,
+        hasEffortChange: pendingEffortChange,
         hasCompaction: pendingCompaction,
         hasMultimodalMedia: pendingMultimodalMedia,
         hasSystemInjection: pendingSystemInjection,
@@ -257,32 +280,66 @@ export class CacheEstimator {
       pendingUsage = null;
       pendingReasoningModelId = undefined;
       pendingNoteModelName = undefined;
+      pendingEffortLevel = undefined;
+      pendingEffortChange = false;
       pendingCompaction = false;
       pendingMultimodalMedia = false;
       pendingSystemInjection = false;
+      pendingRequestStartMs = nextStepRequestStartMs;
+      nextStepRequestStartMs = undefined;
+      hasSeenCurrentStepOutput = false;
     };
 
     for (const event of events) {
       const hasSeenStep = steps.length > 0 || pendingCredit !== null;
 
       if (event.type === 'assistant') {
+        hasSeenCurrentStepOutput = true;
         pendingOutputChars += event.chars;
         if (event.reasoningModelId) {
           pendingReasoningModelId = event.reasoningModelId;
         }
+        if (event.effortLevel) {
+          pendingEffortLevel = event.effortLevel;
+        }
+        continue;
+      }
+      if (event.type === 'effort_level_change') {
+        if (event.effortLevel) {
+          pendingEffortLevel = event.effortLevel;
+        }
+        if (
+          hasSeenStep &&
+          (!event.previousEffortLevel || event.previousEffortLevel !== event.effortLevel)
+        ) {
+          pendingEffortChange = true;
+        }
         continue;
       }
       if (event.type === 'tool_call') {
+        hasSeenCurrentStepOutput = true;
         pendingOutputChars += event.argsChars;
         continue;
       }
       if (event.type === 'user') {
+        recordRequestTrigger(event.timestampMs);
         if (hasSeenStep && event.hasImages) {
           pendingMultimodalMedia = true;
         }
         continue;
       }
+      if (event.type === 'turn_start') {
+        recordRequestTrigger(event.timestampMs);
+        continue;
+      }
       if (event.type === 'tool_result') {
+        if (hasSeenCurrentStepOutput) {
+          // A fast tool_result emitted after assistant/tool_call but before credit_split
+          // triggers the NEXT LLM step and must not overwrite the current step's request start.
+          recordNextStepTrigger(event.timestampMs);
+        } else {
+          recordRequestTrigger(event.timestampMs);
+        }
         if (hasSeenStep && event.hasImages) {
           pendingMultimodalMedia = true;
         }
@@ -360,6 +417,7 @@ export class CacheEstimator {
     const turns: TurnMetric[] = [];
     let activeReasoningModelId: string | undefined;
     let activeNoteModelName: string | undefined;
+    let activeEffortLevel: string | undefined;
 
     for (let i = 0; i < steps.length; i++) {
       const cur = steps[i]!;
@@ -368,11 +426,15 @@ export class CacheEstimator {
 
       const prevReasoningModelId = activeReasoningModelId;
       const prevNoteModelName = activeNoteModelName;
+      const prevEffortLevel = activeEffortLevel;
       if (cur.reasoningModelId) {
         activeReasoningModelId = cur.reasoningModelId;
       }
       if (cur.noteModelName) {
         activeNoteModelName = cur.noteModelName;
+      }
+      if (cur.effortLevel) {
+        activeEffortLevel = cur.effortLevel;
       }
 
       const modelSwitched = Boolean(
@@ -385,6 +447,10 @@ export class CacheEstimator {
             activeNoteModelName &&
             prevNoteModelName !== activeNoteModelName),
       );
+      const effortChanged = Boolean(
+        cur.hasEffortChange ||
+          (prevEffortLevel && activeEffortLevel && prevEffortLevel !== activeEffortLevel),
+      );
 
       const stepProfile = activeReasoningModelId
         ? this.registry.resolve(activeReasoningModelId)
@@ -396,6 +462,7 @@ export class CacheEstimator {
           turnIndex,
           timestampMs: cur.timestampMs,
           stepGapSec: null,
+          calibrationGapSec: null,
           prevContextPct: 0,
           contextPct: cur.contextPct,
           deltaCredit: cur.mainCredit,
@@ -415,10 +482,17 @@ export class CacheEstimator {
 
       const deltaCredit = Math.max(0, cur.mainCredit - prev.mainCredit);
       const stepGapSec = Math.max(0, (cur.timestampMs - prev.timestampMs) / 1000);
+      const calibrationGapSec =
+        cur.requestStartMs !== undefined &&
+        cur.requestStartMs >= prev.timestampMs &&
+        cur.requestStartMs <= cur.timestampMs
+          ? Math.max(0, (cur.requestStartMs - prev.timestampMs) / 1000)
+          : stepGapSec;
       const prevPct = prev.contextPct;
       const curPct = cur.contextPct;
       const signals: TurnStepSignals = {
         modelSwitched,
+        effortChanged,
         hasCompaction: cur.hasCompaction || curPct < prevPct - 2,
         hasMultimodalMedia: cur.hasMultimodalMedia,
         hasSystemInjection: cur.hasSystemInjection,
@@ -430,6 +504,7 @@ export class CacheEstimator {
           turnIndex,
           timestampMs: cur.timestampMs,
           stepGapSec,
+          calibrationGapSec,
           prevContextPct: prevPct,
           contextPct: curPct,
           deltaCredit,
@@ -486,6 +561,7 @@ export class CacheEstimator {
       const outputDominant = deltaCredit <= 0 || outputCost >= 0.6 * deltaCredit;
       const hasNonIdleCauseSignal =
         signals.modelSwitched ||
+        signals.effortChanged ||
         signals.hasCompaction ||
         signals.hasMultimodalMedia ||
         signals.hasSystemInjection;
@@ -494,14 +570,15 @@ export class CacheEstimator {
         prevPct >= 8 &&
         !outputDominant &&
         !hasNonIdleCauseSignal &&
-        stepGapSec > 0 &&
-        stepGapSec <= 3600 &&
+        calibrationGapSec > 0 &&
+        calibrationGapSec <= 3600 &&
         (verdict === 'HIT' || verdict === 'MISS');
 
       turns.push({
         turnIndex,
         timestampMs: cur.timestampMs,
         stepGapSec,
+        calibrationGapSec,
         prevContextPct: prevPct,
         contextPct: curPct,
         deltaCredit,

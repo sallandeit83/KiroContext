@@ -109,6 +109,43 @@ function normalizeReasoningModelId(raw: unknown): string | undefined {
   return trimmed.replace(/^qdev::/i, '');
 }
 
+function normalizeEffortLevel(raw: unknown): string | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase();
+    return trimmed || undefined;
+  }
+  if (isRecord(raw)) {
+    const candidate =
+      getOwn(raw, 'effortLevel') ??
+      getOwn(raw, 'reasoningEffort') ??
+      getOwn(raw, 'level') ??
+      getOwn(raw, 'value');
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim().toLowerCase();
+      return trimmed || undefined;
+    }
+  }
+  return undefined;
+}
+
+function extractPayloadEffortLevel(payload: Record<string, unknown>): string | undefined {
+  const direct = normalizeEffortLevel(
+    getOwn(payload, 'effortLevel') ?? getOwn(payload, 'reasoningEffort'),
+  );
+  if (direct) {
+    return direct;
+  }
+  const meta = getOwn(payload, '_meta');
+  if (!isRecord(meta)) {
+    return undefined;
+  }
+  const kiro = getOwn(meta, 'kiro');
+  if (!isRecord(kiro)) {
+    return undefined;
+  }
+  return normalizeEffortLevel(getOwn(kiro, 'effortLevel') ?? getOwn(kiro, 'reasoningEffort'));
+}
+
 function hasToolResultImages(rawContent: string, payload: Record<string, unknown>): boolean {
   const payloadImages = getOwn(payload, 'images');
   if (Array.isArray(payloadImages) && payloadImages.length > 0) {
@@ -390,6 +427,7 @@ export class MessagesJsonlParser {
         const operationType =
           opRaw === 'Reasoning' ? 'Reasoning' : opRaw === 'Say' ? 'Say' : 'Other';
         const reasoningModelId = normalizeReasoningModelId(getOwn(payload, 'reasoningModelId'));
+        const effortLevel = extractPayloadEffortLevel(payload);
         return {
           type: 'assistant',
           timestampMs,
@@ -398,6 +436,7 @@ export class MessagesJsonlParser {
           chars: content.length,
           cjkChars: countCjkChars(content),
           ...(reasoningModelId ? { reasoningModelId } : {}),
+          ...(effortLevel ? { effortLevel } : {}),
         };
       }
       case 'tool_call': {
@@ -494,30 +533,77 @@ export class MessagesJsonlParser {
         };
       }
       case 'turn_start': {
+        const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
         return {
           type: 'turn_start',
           timestampMs,
+          ...(executionId ? { executionId } : {}),
         };
       }
       case 'turn_end': {
-        const stopReason = asString(getOwn(payload, 'stopReason')) || undefined;
+        const stopReason = asString(getOwn(payload, 'stopReason')).trim() || undefined;
+        const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
         return {
           type: 'turn_end',
           timestampMs,
           ...(stopReason ? { stopReason } : {}),
+          ...(executionId ? { executionId } : {}),
         };
       }
       case 'session_event': {
         const category = asString(getOwn(payload, 'category')) || 'unknown';
+        const ctx = getOwn(payload, 'context');
+        const executionId = isRecord(ctx)
+          ? asString(getOwn(ctx, 'executionId')).trim() || undefined
+          : undefined;
+        const status = isRecord(ctx)
+          ? asString(getOwn(ctx, 'status')).trim() || undefined
+          : undefined;
         return {
           type: 'session_event',
           timestampMs,
           category,
+          ...(executionId ? { executionId } : {}),
+          ...(status ? { status } : {}),
+        };
+      }
+      case 'pending_interaction': {
+        const toolCallId = asString(getOwn(payload, 'toolCallId')).trim() || undefined;
+        const interactionType = asString(getOwn(payload, 'interactionType')).trim() || undefined;
+        return {
+          type: 'pending_interaction',
+          timestampMs,
+          ...(toolCallId ? { toolCallId } : {}),
+          ...(interactionType ? { interactionType } : {}),
+        };
+      }
+      case 'interaction_resolved': {
+        const toolCallId = asString(getOwn(payload, 'toolCallId')).trim() || undefined;
+        return {
+          type: 'interaction_resolved',
+          timestampMs,
+          ...(toolCallId ? { toolCallId } : {}),
         };
       }
       case 'session_metadata': {
         const key = asString(getOwn(payload, 'key'));
         const value = getOwn(payload, 'value');
+        if (key === 'displayError' && isRecord(value)) {
+          const message = asString(getOwn(value, 'message')).trim();
+          const errorType = asString(getOwn(value, 'errorType')).trim() || 'UnknownError';
+          const retryErrorType = asString(getOwn(value, 'retryErrorType')).trim() || undefined;
+          const errorSource = asString(getOwn(value, 'errorSource')).trim() || undefined;
+          const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
+          return {
+            type: 'display_error',
+            timestampMs,
+            ...(executionId ? { executionId } : {}),
+            message,
+            errorType,
+            ...(retryErrorType ? { retryErrorType } : {}),
+            ...(errorSource ? { errorSource } : {}),
+          };
+        }
         if (key === 'creditSplit' && isRecord(value)) {
           return {
             type: 'credit_split',
@@ -533,6 +619,20 @@ export class MessagesJsonlParser {
             timestampMs,
             usagePercentage: asFiniteNumber(getOwn(value, 'usagePercentage')),
           };
+        }
+        if (key === 'effortLevel' || key === 'reasoningEffort') {
+          const effortLevel = normalizeEffortLevel(value);
+          if (effortLevel) {
+            const previousEffortLevel = isRecord(value)
+              ? normalizeEffortLevel(getOwn(value, 'previous') ?? getOwn(value, 'previousEffortLevel'))
+              : undefined;
+            return {
+              type: 'effort_level_change',
+              timestampMs,
+              effortLevel,
+              ...(previousEffortLevel ? { previousEffortLevel } : {}),
+            };
+          }
         }
         return { type: 'other', timestampMs, rawType: `session_metadata:${key}` };
       }

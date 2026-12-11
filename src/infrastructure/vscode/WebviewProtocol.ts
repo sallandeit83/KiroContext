@@ -6,6 +6,7 @@ import type {
   TurnMetric,
 } from '../../domain/models/TurnMetric';
 import type { AgyDartStatusSnapshot } from '../../domain/ports/McpConfigPort';
+import type { AutoRetryState } from '../../domain/services/AutoRetryPolicy';
 import type { KeepaliveState } from '../../domain/services/KeepalivePolicy';
 import type { TtlConfidence, TtlHealthStatus, TtlSource } from '../../domain/value-objects/TtlWindow';
 
@@ -52,6 +53,10 @@ export interface SidebarViewModel {
     readonly transportHint: string;
     readonly promptText: string;
   };
+  readonly autoRetry: AutoRetryState & {
+    readonly autoSendSupported: boolean;
+    readonly promptText: string;
+  };
   readonly handoff: {
     readonly primaryMode: 'warm' | 'cold';
     readonly modifiedFileCount: number;
@@ -88,6 +93,11 @@ export type WebviewToHostMessage =
   | { readonly type: 'updateKeepaliveConfig'; readonly leadSec?: number; readonly maxCount?: number }
   | { readonly type: 'resetKeepalive' }
   | { readonly type: 'copyKeepalivePrompt' }
+  | { readonly type: 'toggleAutoRetry'; readonly enabled: boolean }
+  | { readonly type: 'updateAutoRetryConfig'; readonly maxRetries?: number; readonly delaySec?: number }
+  | { readonly type: 'cancelAutoRetryPending' }
+  | { readonly type: 'resetAutoRetry' }
+  | { readonly type: 'sendContinueNow' }
   | { readonly type: 'copyWarmHandoff'; readonly outputPath?: string }
   | { readonly type: 'copyColdHandoff' }
   | { readonly type: 'requestColdPreview' }

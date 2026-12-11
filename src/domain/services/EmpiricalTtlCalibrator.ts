@@ -49,9 +49,16 @@ export class EmpiricalTtlCalibrator {
       .filter((o) => o.outcome === 'MISS' && Number.isFinite(o.gapSec) && o.gapSec > 0)
       .sort((a, b) => a.gapSec - b.gapSec);
 
-    // Robust warm lower bound L: reject isolated extreme high outlier if >=2 warm samples exist
+    const aboveDefaultWarm = warmObs.filter((o) => o.gapSec > input.defaultTtlSec);
+
+    // Robust warm lower bound L:
+    // - Reject a single isolated >default warm hit (occasional backend lazy LRU eviction)
+    // - Reject isolated extreme high outlier if >=2 warm samples exist
     let lowerBoundSec: number | undefined;
-    if (warmObs.length >= 2) {
+    if (aboveDefaultWarm.length === 1) {
+      lowerBoundSec =
+        warmObs.length >= 2 ? Math.round(warmObs[1]!.gapSec) : input.defaultTtlSec;
+    } else if (warmObs.length >= 2) {
       const top = warmObs[0]!.gapSec;
       const second = warmObs[1]!.gapSec;
       const isExtremeOutlier = top > second * 1.4 && top > input.defaultTtlSec * 1.3;
@@ -87,7 +94,14 @@ export class EmpiricalTtlCalibrator {
       const bracketWidth = upperBoundSec - lowerBoundSec;
       const isTightEnough = bracketWidth <= Math.max(120, Math.round(lowerBoundSec * 0.5));
       if (isTightEnough) {
-        const ttlSec = Math.round((lowerBoundSec + upperBoundSec) / 2);
+        // When defaultTtlSec already lies within [L, U], observations are consistent with
+        // the default TTL (neither proving it longer nor shorter); keep defaultTtlSec to
+        // avoid inflating expiry estimates toward a wide upper MISS gap (e.g. [296, 381] -> 300s).
+        const defaultUnfalsified =
+          lowerBoundSec <= input.defaultTtlSec && input.defaultTtlSec <= upperBoundSec;
+        const ttlSec = defaultUnfalsified
+          ? input.defaultTtlSec
+          : Math.round((lowerBoundSec + upperBoundSec) / 2);
         const hasMultiSamples = warmObs.length >= 2 && validMissObs.length >= 1;
         const confidence: TtlConfidence =
           hasMultiSamples && bracketWidth <= 60 ? 'high' : 'medium';
@@ -102,14 +116,21 @@ export class EmpiricalTtlCalibrator {
       }
     }
 
-    // One-sided extension when multiple warm samples exceed default TTL
-    if (warmObs.length >= 2 && lowerBoundSec !== undefined && lowerBoundSec > input.defaultTtlSec) {
-      return TtlWindow.create({
-        ttlSec: lowerBoundSec,
-        source: derivedSource,
-        confidence: 'medium',
-        lowerBoundSec,
-      });
+    // One-sided extension only when >=3 warm samples consistently exceed default TTL;
+    // apply conservative 95% factor on the second-highest above-default hit to preserve safety margin
+    if (aboveDefaultWarm.length >= 3) {
+      const conservativeTtlSec = Math.max(
+        input.defaultTtlSec,
+        Math.round(aboveDefaultWarm[1]!.gapSec * 0.95),
+      );
+      if (conservativeTtlSec > input.defaultTtlSec) {
+        return TtlWindow.create({
+          ttlSec: conservativeTtlSec,
+          source: derivedSource,
+          confidence: 'medium',
+          lowerBoundSec,
+        });
+      }
     }
 
     // One-sided tightening when multiple cold misses fall below default TTL

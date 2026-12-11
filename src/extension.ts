@@ -1,5 +1,6 @@
 import { basename, join } from 'node:path';
 import * as vscode from 'vscode';
+import { AutoRetryCoordinator } from './application/AutoRetryCoordinator';
 import { GenerateHandoffPromptUseCase } from './application/GenerateHandoffPromptUseCase';
 import { KeepaliveCoordinator } from './application/KeepaliveCoordinator';
 import { ManageAgyDartMcpUseCase } from './application/ManageAgyDartMcpUseCase';
@@ -11,6 +12,8 @@ import type { ExternalFixedPromptStats } from './domain/models/ContextCompositio
 import type { ParsedSessionEvent, SessionSummary } from './domain/models/SessionSnapshot';
 import { resolveLiveActivityPhase } from './domain/models/TurnMetric';
 import type { AgyDartStatusSnapshot, ToolSavingsSummary } from './domain/ports/McpConfigPort';
+import { AutoRetryPolicy } from './domain/services/AutoRetryPolicy';
+import { InterruptionDetector } from './domain/services/InterruptionDetector';
 import { KeepalivePolicy } from './domain/services/KeepalivePolicy';
 import { SessionId } from './domain/value-objects/SessionId';
 import { AcpKeepaliveTransport } from './infrastructure/keepalive/AcpKeepaliveTransport';
@@ -22,6 +25,12 @@ import { ProjectFixedPromptCollector } from './infrastructure/kiro/ProjectFixedP
 import { KiroMcpConfigAdapter } from './infrastructure/mcp/KiroMcpConfigAdapter';
 import { ToolSavingsAggregator } from './infrastructure/mcp/ToolSavingsAggregator';
 import { VsCodeCalibrationStore } from './infrastructure/storage/VsCodeCalibrationStore';
+import {
+  VsCodeEffortHistoryStore,
+  computeEffortChangeTimestampMs,
+  mergeEventsWithEffortChanges,
+  type EffortChangeRecord,
+} from './infrastructure/storage/VsCodeEffortHistoryStore';
 import { KiroContextViewProvider } from './infrastructure/vscode/KiroContextViewProvider';
 import { StatusBarController } from './infrastructure/vscode/StatusBarController';
 import { VsCodeClipboardAdapter } from './infrastructure/vscode/VsCodeClipboardAdapter';
@@ -35,6 +44,9 @@ interface ExtensionSettings {
   readonly keepaliveMaxCount: number;
   readonly explicitTtlSec: number;
   readonly keepalivePromptText: string;
+  readonly autoRetryMaxCount: number;
+  readonly autoRetryDelaySec: number;
+  readonly autoRetryPromptText: string;
 }
 
 function readSettings(): ExtensionSettings {
@@ -52,6 +64,9 @@ function readSettings(): ExtensionSettings {
       'keepalivePromptText',
       '仅回复 OK 以保持上下文缓存热度，请勿调用任何工具或修改任何内容。',
     ),
+    autoRetryMaxCount: cfg.get<number>('autoRetryMaxCount', 3),
+    autoRetryDelaySec: cfg.get<number>('autoRetryDelaySec', 5),
+    autoRetryPromptText: cfg.get<string>('autoRetryPromptText', 'continue').trim() || 'continue',
   };
 }
 
@@ -65,10 +80,14 @@ class KiroContextController implements vscode.Disposable {
   private fixedPromptCollector: ProjectFixedPromptCollector;
   private mcpUseCase: ManageAgyDartMcpUseCase;
   private keepaliveCoordinator: KeepaliveCoordinator;
+  private autoRetryCoordinator: AutoRetryCoordinator;
   private readonly keepalivePolicy: KeepalivePolicy;
+  private readonly autoRetryPolicy: AutoRetryPolicy;
+  private readonly interruptionDetector: InterruptionDetector;
   private readonly alertTransport: AlertClipboardFallbackTransport;
   private readonly toolSavingsAggregator: ToolSavingsAggregator;
   private readonly watcher: KiroSessionWatcher;
+  private readonly effortHistoryStore: VsCodeEffortHistoryStore;
   private readonly monitorUseCase: MonitorActiveSessionUseCase;
   private readonly handoffUseCase: GenerateHandoffPromptUseCase;
   private readonly clipboard: VsCodeClipboardAdapter;
@@ -80,6 +99,7 @@ class KiroContextController implements vscode.Disposable {
   private selectedSessionId: string | null = null;
   private activeSession: SessionSummary | null = null;
   private accumulatedEvents: ParsedSessionEvent[] = [];
+  private activeEffortChanges: EffortChangeRecord[] = [];
   private snapshotModifiedFiles: string[] = [];
   private externalFixedPrompts: ExternalFixedPromptStats | undefined;
   private toolSavings: ToolSavingsSummary | undefined;
@@ -97,6 +117,7 @@ class KiroContextController implements vscode.Disposable {
     this.mcpUseCase = this.createMcpUseCase();
     this.toolSavingsAggregator = new ToolSavingsAggregator();
     this.watcher = new KiroSessionWatcher();
+    this.effortHistoryStore = new VsCodeEffortHistoryStore(context.globalState);
     const calibrationStore = new VsCodeCalibrationStore(context.globalState);
     this.monitorUseCase = new MonitorActiveSessionUseCase(calibrationStore);
     this.clipboard = new VsCodeClipboardAdapter();
@@ -105,8 +126,20 @@ class KiroContextController implements vscode.Disposable {
       maxCount: this.settings.keepaliveMaxCount,
       leadSec: this.settings.keepaliveLeadSec,
     });
+    this.autoRetryPolicy = new AutoRetryPolicy({
+      maxRetries: this.settings.autoRetryMaxCount,
+      delaySec: this.settings.autoRetryDelaySec,
+      defaultEnabled: true,
+    });
+    this.interruptionDetector = new InterruptionDetector();
     this.alertTransport = new AlertClipboardFallbackTransport();
-    this.keepaliveCoordinator = this.createKeepaliveCoordinator();
+    const transports = this.createAutoTransports();
+    this.keepaliveCoordinator = new KeepaliveCoordinator(
+      this.keepalivePolicy,
+      transports,
+      this.alertTransport,
+    );
+    this.autoRetryCoordinator = new AutoRetryCoordinator(this.autoRetryPolicy, transports);
     this.statusBar = new StatusBarController();
     this.mcpStatus = {
       pluginPath: this.settings.contextCarePath,
@@ -132,21 +165,20 @@ class KiroContextController implements vscode.Disposable {
     );
   }
 
-  private createKeepaliveCoordinator(): KeepaliveCoordinator {
+  private createAutoTransports(): [IdeCommandKeepaliveTransport, AcpKeepaliveTransport] {
     const ideTransport = new IdeCommandKeepaliveTransport(vscode.commands);
     const acpTransport = new AcpKeepaliveTransport({
       kiroHome: this.settings.kiroHome || undefined,
       cwdProvider: () => getWorkspacePaths()[0] ?? process.cwd(),
     });
-    return new KeepaliveCoordinator(
-      this.keepalivePolicy,
-      [ideTransport, acpTransport],
-      this.alertTransport,
-    );
+    return [ideTransport, acpTransport];
   }
 
   async start(): Promise<void> {
-    await this.keepaliveCoordinator.probeTransport();
+    await Promise.all([
+      this.keepaliveCoordinator.probeTransport(),
+      this.autoRetryCoordinator.probeTransport(),
+    ]);
     await this.refreshAll();
 
     this.tickTimer = setInterval(() => {
@@ -163,12 +195,25 @@ class KiroContextController implements vscode.Disposable {
     this.locator = new KiroSessionLocator(this.settings.kiroHome || undefined);
     this.fixedPromptCollector = new ProjectFixedPromptCollector(this.settings.kiroHome || undefined);
     this.mcpUseCase = this.createMcpUseCase();
-    this.keepaliveCoordinator = this.createKeepaliveCoordinator();
+    const transports = this.createAutoTransports();
+    this.keepaliveCoordinator = new KeepaliveCoordinator(
+      this.keepalivePolicy,
+      transports,
+      this.alertTransport,
+    );
+    this.autoRetryCoordinator = new AutoRetryCoordinator(this.autoRetryPolicy, transports);
     this.keepaliveCoordinator.updateConfig({
       leadSec: this.settings.keepaliveLeadSec,
       maxCount: this.settings.keepaliveMaxCount,
     });
-    void this.keepaliveCoordinator.probeTransport().then(() => this.refreshAll());
+    this.autoRetryCoordinator.updateConfig({
+      maxRetries: this.settings.autoRetryMaxCount,
+      delaySec: this.settings.autoRetryDelaySec,
+    });
+    void Promise.all([
+      this.keepaliveCoordinator.probeTransport(),
+      this.autoRetryCoordinator.probeTransport(),
+    ]).then(() => this.refreshAll());
   }
 
   async refreshAll(): Promise<void> {
@@ -178,6 +223,7 @@ class KiroContextController implements vscode.Disposable {
       this.mcpUseCase.getStatus(wsPaths),
       this.fixedPromptCollector.collect(wsPaths),
       this.keepaliveCoordinator.probeTransport(),
+      this.autoRetryCoordinator.probeTransport(),
     ]);
     this.sessions = sessions;
     this.mcpStatus = mcpStatus;
@@ -193,10 +239,19 @@ class KiroContextController implements vscode.Disposable {
     if (this.activeSession?.id !== target.id) {
       await this.attachSession(target);
     } else {
+      const prevEffort = this.activeSession.effortLevel;
       this.activeSession = target;
       this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(target.sessionDir);
       const delta = await this.watcher.readIncremental();
       this.applyEventDelta(delta.events, delta.wasReset);
+      if (target.effortLevel && target.effortLevel !== prevEffort) {
+        const changeTs = computeEffortChangeTimestampMs(Date.now(), delta.events);
+        this.activeEffortChanges = await this.effortHistoryStore.recordEffortLevel(
+          target.id,
+          target.effortLevel,
+          changeTs,
+        );
+      }
       await this.recomputeAndPublish();
     }
   }
@@ -264,11 +319,11 @@ class KiroContextController implements vscode.Disposable {
   private async discoverSessionsAndMaybeSwitch(): Promise<void> {
     const wsPaths = getWorkspacePaths();
     const prevListSignature = this.sessions
-      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.status}`)
+      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.effortLevel ?? ''}:${s.status}`)
       .join('|');
     this.sessions = await this.locator.listWorkspaceSessions(wsPaths);
     const nextListSignature = this.sessions
-      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.status}`)
+      .map((s) => `${s.id}:${s.title}:${s.modelId}:${s.modelDisplay}:${s.effortLevel ?? ''}:${s.status}`)
       .join('|');
 
     if (this.selectionMode === 'auto') {
@@ -313,17 +368,24 @@ class KiroContextController implements vscode.Disposable {
     this.watcher.dispose();
     this.activeSession = null;
     this.accumulatedEvents = [];
+    this.activeEffortChanges = [];
     this.snapshotModifiedFiles = [];
     this.toolSavings = undefined;
     this.lastTurnCount = 0;
     this.latestState = null;
     this.keepaliveCoordinator.onSessionChanged(null);
+    this.autoRetryCoordinator.onSessionAttached(null, 0);
     this.statusBar.setIdle();
   }
 
   private async attachSession(session: SessionSummary): Promise<void> {
     this.activeSession = session;
     this.accumulatedEvents = [];
+    this.activeEffortChanges = await this.effortHistoryStore.recordEffortLevel(
+      session.id,
+      session.effortLevel,
+      Date.parse(session.lastModifiedAt) || Date.now(),
+    );
     this.toolSavings = undefined;
     this.lastTurnCount = 0;
     this.keepaliveCoordinator.onSessionChanged(session.id);
@@ -335,6 +397,8 @@ class KiroContextController implements vscode.Disposable {
     this.watcher.attach(messagesPath, metaPath);
     const initial = await this.watcher.readIncremental();
     this.applyEventDelta(initial.events, true);
+    // Arm watermark AFTER loading historical events so old errors never auto-trigger continue
+    this.autoRetryCoordinator.onSessionAttached(session.id, this.accumulatedEvents.length);
 
     await this.recomputeAndPublish();
 
@@ -346,7 +410,7 @@ class KiroContextController implements vscode.Disposable {
           delta.events.some(
             (e) => e.type === 'tool_call' || e.type === 'tool_result' || e.type === 'turn_end',
           );
-        void this.onIncrementalEvents(shouldScanSnapshots);
+        void this.onIncrementalEvents(shouldScanSnapshots, delta.events);
       },
       150,
       1000,
@@ -369,8 +433,11 @@ class KiroContextController implements vscode.Disposable {
     }
     const prev = this.activeSession;
     const modelChanged = prev.modelId !== latest.modelId;
+    const effortChanged =
+      Boolean(latest.effortLevel) && prev.effortLevel !== latest.effortLevel;
     const metaChanged =
       modelChanged ||
+      effortChanged ||
       prev.modelDisplay !== latest.modelDisplay ||
       prev.title !== latest.title ||
       prev.status !== latest.status ||
@@ -382,7 +449,14 @@ class KiroContextController implements vscode.Disposable {
 
     this.activeSession = latest;
     this.replaceSessionInList(latest);
-    if (modelChanged) {
+    if (effortChanged) {
+      this.activeEffortChanges = await this.effortHistoryStore.recordEffortLevel(
+        latest.id,
+        latest.effortLevel,
+        Date.now(),
+      );
+    }
+    if (modelChanged || effortChanged) {
       await this.recomputeAndPublish();
     } else {
       this.updateStatusBar(Date.now());
@@ -413,10 +487,14 @@ class KiroContextController implements vscode.Disposable {
     }
   }
 
-  private async onIncrementalEvents(shouldScanSnapshots: boolean): Promise<void> {
+  private async onIncrementalEvents(
+    shouldScanSnapshots: boolean,
+    deltaEvents: readonly ParsedSessionEvent[] = [],
+  ): Promise<void> {
     if (!this.activeSession) {
       return;
     }
+    const prevEffortLevel = this.activeSession.effortLevel;
     const latestMeta = await this.locator.readSessionMeta(
       this.activeSession.sessionDir,
       this.activeSession,
@@ -424,6 +502,14 @@ class KiroContextController implements vscode.Disposable {
     if (latestMeta && latestMeta.id === this.activeSession.id) {
       this.activeSession = latestMeta;
       this.replaceSessionInList(latestMeta);
+      if (latestMeta.effortLevel && latestMeta.effortLevel !== prevEffortLevel) {
+        const changeTs = computeEffortChangeTimestampMs(Date.now(), deltaEvents);
+        this.activeEffortChanges = await this.effortHistoryStore.recordEffortLevel(
+          latestMeta.id,
+          latestMeta.effortLevel,
+          changeTs,
+        );
+      }
     }
     if (shouldScanSnapshots) {
       this.snapshotModifiedFiles = await this.locator.collectSnapshotModifiedFiles(
@@ -440,9 +526,13 @@ class KiroContextController implements vscode.Disposable {
       return;
     }
 
+    const evaluatedEvents = mergeEventsWithEffortChanges(
+      this.accumulatedEvents,
+      this.activeEffortChanges,
+    );
     const state = await this.monitorUseCase.evaluate({
       session: this.activeSession,
-      events: this.accumulatedEvents,
+      events: evaluatedEvents,
       snapshotModifiedFiles: this.snapshotModifiedFiles,
       externalFixedPrompts: this.externalFixedPrompts,
       explicitTtlSec: this.settings.explicitTtlSec > 0 ? this.settings.explicitTtlSec : undefined,
@@ -463,6 +553,27 @@ class KiroContextController implements vscode.Disposable {
       }
     }
 
+    // Observe session interruption state for auto-continue
+    const interruptionState = this.interruptionDetector.detect(this.accumulatedEvents);
+    const retryObs = this.autoRetryCoordinator.observeState(interruptionState, Date.now());
+    if (retryObs.circuitJustTripped) {
+      const msg = retryObs.tripReason ?? '检测到不可重试错误，异常自动继续已熔断停用';
+      this.postToast('error', msg);
+      void vscode.window.showWarningMessage(`KiroContext：${msg}`);
+    } else if (retryObs.limitReachedNow) {
+      const msg = retryObs.pauseReason ?? '连续重试已达上限，已自动暂停';
+      this.postToast('warn', msg);
+      void vscode.window.showWarningMessage(`KiroContext：${msg}`);
+    } else if (retryObs.scheduledNow) {
+      const pending = this.autoRetryCoordinator.getSnapshot().pendingRetry;
+      if (pending) {
+        this.postToast(
+          'warn',
+          `检测到 ${pending.errorLabel}，将在 ${pending.delaySec}s 后自动发送 ${this.settings.autoRetryPromptText}`,
+        );
+      }
+    }
+
     this.latestState = state;
     this.updateStatusBar(Date.now());
     this.pushViewState();
@@ -478,8 +589,53 @@ class KiroContextController implements vscode.Disposable {
 
     const activity = this.latestState.cacheReport.llmActivity;
     const livePhase = resolveLiveActivityPhase(activity.phase, activity.lastActivityAtMs, nowMs);
-    // While the agent is actively streaming or executing a tool, never interrupt with keepalive/alerts
+    // While the agent is actively streaming or executing a tool, never interrupt with keepalive/retry
     if (livePhase !== 'idle') {
+      return;
+    }
+
+    // 1. Auto-continue on interruption takes priority over cache keepalive
+    const retryTick = await this.autoRetryCoordinator.tick({
+      sessionId: this.activeSession.id,
+      promptText: this.settings.autoRetryPromptText,
+      nowMs,
+      livePhase,
+      sessionStatus: this.activeSession.status,
+    });
+
+    if (retryTick.triggered && retryTick.sendResult) {
+      const arSnap = this.autoRetryCoordinator.getSnapshot();
+      if (retryTick.sendResult.ok) {
+        if (retryTick.hardLimitTripped) {
+          const msg = arSnap.tripReason ?? '本会话累计自动重试已达安全上限，已熔断停用';
+          this.postToast('warn', msg);
+          void vscode.window.showWarningMessage(`KiroContext：${msg}`);
+        } else {
+          this.postToast(
+            'info',
+            `已自动发送 ${this.settings.autoRetryPromptText}（连续第 ${retryTick.attemptNumber ?? arSnap.consecutiveRetries}/${arSnap.maxRetries} 次）`,
+          );
+        }
+      } else if (retryTick.circuitJustTripped) {
+        const msg = arSnap.tripReason ?? '异常自动继续通道连续失败，已熔断停用';
+        this.postToast('error', msg);
+        void vscode.window.showWarningMessage(`KiroContext：${msg}`);
+      } else {
+        this.postToast('warn', retryTick.sendResult.message);
+      }
+      this.updateStatusBar(Date.now());
+      this.pushViewState();
+      return;
+    }
+
+    // Mutual exclusion: never send keepalive "OK" while session is failed or awaiting auto-retry
+    const arSnapNow = this.autoRetryCoordinator.getSnapshot();
+    if (
+      arSnapNow.pendingRetry !== null ||
+      arSnapNow.activeInterruption !== null ||
+      this.activeSession.status === 'failed' ||
+      this.autoRetryCoordinator.isSending
+    ) {
       return;
     }
 
@@ -542,6 +698,11 @@ class KiroContextController implements vscode.Disposable {
     const remainingSec = this.latestState.ttlWindow.remainingSecAt(anchorMs, nowMs);
     const health = this.latestState.ttlWindow.statusAt(anchorMs, nowMs);
 
+    const arSnap = this.autoRetryCoordinator.getSnapshot();
+    const autoRetryPendingSec = arSnap.pendingRetry
+      ? Math.max(0, (arSnap.pendingRetry.scheduledAtMs - nowMs) / 1000)
+      : null;
+
     this.statusBar.update({
       title: this.activeSession.title,
       remainingSec,
@@ -550,6 +711,8 @@ class KiroContextController implements vscode.Disposable {
       contextPct: this.latestState.cacheReport.latestContextPct,
       keepaliveEnabled: this.keepaliveCoordinator.getSnapshot().enabled,
       activityPhase: livePhase,
+      autoRetryPendingSec,
+      autoRetryErrorLabel: arSnap.pendingRetry?.errorLabel ?? null,
     });
   }
 
@@ -564,6 +727,7 @@ class KiroContextController implements vscode.Disposable {
     }));
 
     const kaSnap = this.keepaliveCoordinator.getSnapshot();
+    const arSnap = this.autoRetryCoordinator.getSnapshot();
     const mcpWithSavings: AgyDartStatusSnapshot = {
       ...this.mcpStatus,
       savings: this.toolSavings,
@@ -579,6 +743,10 @@ class KiroContextController implements vscode.Disposable {
         keepalive: {
           ...kaSnap,
           promptText: this.settings.keepalivePromptText,
+        },
+        autoRetry: {
+          ...arSnap,
+          promptText: this.settings.autoRetryPromptText,
         },
         handoff: {
           primaryMode: 'cold',
@@ -637,6 +805,10 @@ class KiroContextController implements vscode.Disposable {
       keepalive: {
         ...kaSnap,
         promptText: this.settings.keepalivePromptText,
+      },
+      autoRetry: {
+        ...arSnap,
+        promptText: this.settings.autoRetryPromptText,
       },
       handoff: {
         primaryMode: livePhase === 'llm_streaming' || remainingSec > 0 ? 'warm' : 'cold',
@@ -715,6 +887,54 @@ class KiroContextController implements vscode.Disposable {
         await this.clipboard.writeText(this.settings.keepalivePromptText);
         this.postToast('info', '已复制续温短句到剪贴板');
         return;
+      case 'toggleAutoRetry': {
+        const res = this.autoRetryCoordinator.setEnabled(msg.enabled, this.accumulatedEvents.length);
+        if (!res.ok && res.reason) {
+          this.postToast('warn', res.reason);
+        }
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        return;
+      }
+      case 'updateAutoRetryConfig':
+        this.autoRetryCoordinator.updateConfig({
+          maxRetries: msg.maxRetries,
+          delaySec: msg.delaySec,
+        });
+        this.pushViewState();
+        return;
+      case 'cancelAutoRetryPending':
+        if (this.autoRetryCoordinator.cancelPending()) {
+          this.postToast('info', '已取消本次自动继续（仍保持监听后续新中断）');
+        }
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        return;
+      case 'resetAutoRetry':
+        this.autoRetryCoordinator.reset(this.accumulatedEvents.length);
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        this.postToast('info', '已重置异常中断重试计数与断路器');
+        return;
+      case 'sendContinueNow': {
+        if (!this.activeSession) {
+          this.postToast('warn', '当前无活跃 Kiro 会话');
+          return;
+        }
+        const sendRes = await this.autoRetryCoordinator.sendContinueNow(
+          this.activeSession.id,
+          this.settings.autoRetryPromptText,
+        );
+        this.postToast(
+          sendRes.ok ? 'info' : 'error',
+          sendRes.ok
+            ? `已立即向当前会话发送 ${this.settings.autoRetryPromptText}`
+            : sendRes.message,
+        );
+        this.updateStatusBar(Date.now());
+        this.pushViewState();
+        return;
+      }
       case 'copyWarmHandoff':
         await this.copyWarmHandoff(msg.outputPath);
         return;

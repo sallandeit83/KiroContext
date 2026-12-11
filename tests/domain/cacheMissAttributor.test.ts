@@ -23,11 +23,11 @@ function makeTurn(overrides: Partial<TurnMetric> & { turnIndex: number }): TurnM
 }
 
 describe('CacheMissAttributor', () => {
-  it('attributes MISS turns across all 6 causes with agy-dart priority order', () => {
+  it('attributes MISS turns across all 7 causes with expected priority order', () => {
     const attributor = new CacheMissAttributor();
     const turns: TurnMetric[] = [
       makeTurn({ turnIndex: 1, verdict: 'COLD', stepGapSec: null }),
-      // 1. model_switch beats compaction, ttl, media, system_injection
+      // 1. model_switch beats effort_change, compaction, ttl, media, system_injection
       makeTurn({
         turnIndex: 2,
         verdict: 'MISS',
@@ -37,14 +37,31 @@ describe('CacheMissAttributor', () => {
         slopePosition: 1.0,
         signals: {
           modelSwitched: true,
+          effortChanged: true,
           hasCompaction: true,
           hasMultimodalMedia: true,
           hasSystemInjection: true,
         },
       }),
-      // 2. compaction_or_truncation beats ttl, media, system_injection
+      // 2. effort_change beats compaction, ttl, media, system_injection
       makeTurn({
         turnIndex: 3,
+        verdict: 'MISS',
+        stepGapSec: 55,
+        prevContextPct: 30,
+        contextPct: 30.5,
+        slopePosition: 0.99,
+        signals: {
+          modelSwitched: false,
+          effortChanged: true,
+          hasCompaction: false,
+          hasMultimodalMedia: true,
+          hasSystemInjection: true,
+        },
+      }),
+      // 3. compaction_or_truncation beats ttl, media, system_injection
+      makeTurn({
+        turnIndex: 4,
         verdict: 'MISS',
         stepGapSec: 450,
         prevContextPct: 50,
@@ -52,74 +69,78 @@ describe('CacheMissAttributor', () => {
         slopePosition: null,
         signals: {
           modelSwitched: false,
+          effortChanged: false,
           hasCompaction: true,
           hasMultimodalMedia: true,
           hasSystemInjection: true,
         },
       }),
-      // 3. ttl_idle_expiry beats media and system_injection
+      // 4. ttl_idle_expiry beats media and system_injection
       makeTurn({
-        turnIndex: 4,
+        turnIndex: 5,
         verdict: 'MISS',
         stepGapSec: 320,
         slopePosition: 0.98,
         signals: {
           modelSwitched: false,
+          effortChanged: false,
           hasCompaction: false,
           hasMultimodalMedia: true,
           hasSystemInjection: true,
         },
       }),
-      // 4. multimodal_media beats system_injection
+      // 5. multimodal_media beats system_injection
       makeTurn({
-        turnIndex: 5,
+        turnIndex: 6,
         verdict: 'MISS',
         stepGapSec: 45,
         slopePosition: 0.95,
         signals: {
           modelSwitched: false,
+          effortChanged: false,
           hasCompaction: false,
           hasMultimodalMedia: true,
           hasSystemInjection: true,
         },
       }),
-      // 5. system_injection when gap < TTL and no media/compaction/model switch
+      // 6. system_injection when gap < TTL and no media/compaction/model/effort switch
       makeTurn({
-        turnIndex: 6,
+        turnIndex: 7,
         verdict: 'MISS',
         stepGapSec: 50,
         slopePosition: 0.92,
         signals: {
           modelSwitched: false,
+          effortChanged: false,
           hasCompaction: false,
           hasMultimodalMedia: false,
           hasSystemInjection: true,
         },
       }),
-      // 6a. prefix_drift full_cold (position >= 0.85)
+      // 7a. prefix_drift full_cold (position >= 0.85)
       makeTurn({
-        turnIndex: 7,
+        turnIndex: 8,
         verdict: 'MISS',
         stepGapSec: 37,
         slopePosition: 0.96,
       }),
-      // 6b. prefix_drift partial_hit (0.65 <= position < 0.85)
+      // 7b. prefix_drift partial_hit (0.65 <= position < 0.85)
       makeTurn({
-        turnIndex: 8,
+        turnIndex: 9,
         verdict: 'MISS',
         stepGapSec: 42,
         slopePosition: 0.72,
       }),
-      // 6c. prefix_drift unreported (slopePosition null, not compaction)
+      // 7c. prefix_drift unreported (slopePosition null, not compaction)
       makeTurn({
-        turnIndex: 9,
+        turnIndex: 10,
         verdict: 'MISS',
         stepGapSec: 55,
         slopePosition: null,
       }),
       // PARTIAL and HIT turns are NOT counted as busts
       makeTurn({
-        turnIndex: 10,
+        turnIndex: 11,
         verdict: 'PARTIAL',
         stepGapSec: 30,
         slopePosition: 0.5,
@@ -129,23 +150,25 @@ describe('CacheMissAttributor', () => {
     const result = attributor.attribute(turns, { effectiveTtlSec: 300 });
 
     expect(result.turns[1]?.missCause).toBe('model_switch');
-    expect(result.turns[2]?.missCause).toBe('compaction_or_truncation');
-    expect(result.turns[3]?.missCause).toBe('ttl_idle_expiry');
-    expect(result.turns[4]?.missCause).toBe('multimodal_media');
-    expect(result.turns[5]?.missCause).toBe('system_injection');
-    expect(result.turns[6]?.missCause).toBe('prefix_drift');
-    expect(result.turns[6]?.driftState).toBe('full_cold');
+    expect(result.turns[2]?.missCause).toBe('effort_change');
+    expect(result.turns[3]?.missCause).toBe('compaction_or_truncation');
+    expect(result.turns[4]?.missCause).toBe('ttl_idle_expiry');
+    expect(result.turns[5]?.missCause).toBe('multimodal_media');
+    expect(result.turns[6]?.missCause).toBe('system_injection');
     expect(result.turns[7]?.missCause).toBe('prefix_drift');
-    expect(result.turns[7]?.driftState).toBe('partial_hit');
+    expect(result.turns[7]?.driftState).toBe('full_cold');
     expect(result.turns[8]?.missCause).toBe('prefix_drift');
-    expect(result.turns[8]?.driftState).toBe('unreported');
-    expect(result.turns[9]?.missCause).toBeUndefined();
+    expect(result.turns[8]?.driftState).toBe('partial_hit');
+    expect(result.turns[9]?.missCause).toBe('prefix_drift');
+    expect(result.turns[9]?.driftState).toBe('unreported');
+    expect(result.turns[10]?.missCause).toBeUndefined();
 
-    expect(result.summary.totalMisses).toBe(8);
+    expect(result.summary.totalMisses).toBe(9);
     expect(result.summary.byCause).toEqual({
       ttl_idle_expiry: 1,
       compaction_or_truncation: 1,
       model_switch: 1,
+      effort_change: 1,
       system_injection: 1,
       multimodal_media: 1,
       prefix_drift: 3,
@@ -155,6 +178,8 @@ describe('CacheMissAttributor', () => {
       partialHit: 1,
       unreported: 1,
     });
+    // effort_change short-gap miss must NOT be counted as shortGapCold prefix_drift
+    expect(result.summary.shortGapCold.count).toBe(1);
   });
 
   it('detects server_cliff_likely when short-gap (20s..60s) full-cold prefix_drift coexists with <20s warm HIT', () => {

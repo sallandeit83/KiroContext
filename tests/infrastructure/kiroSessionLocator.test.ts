@@ -54,6 +54,7 @@ describe('KiroSessionLocator', () => {
         id: 'sess_new',
         title: 'Newest Session',
         modelId: 'claude-opus-5.5',
+        effortLevel: 'High',
         contextSnapshotModelDisplay: { display: 'Claude Opus 5.5' },
         workspacePaths: ['d:\\Work\\DemoApp'],
         status: 'active',
@@ -69,6 +70,7 @@ describe('KiroSessionLocator', () => {
     expect(sessions[0]?.id).toBe('sess_new');
     expect(sessions[0]?.modelId).toBe('claude-opus-5.5');
     expect(sessions[0]?.modelDisplay).toBe('Claude Opus 5.5');
+    expect(sessions[0]?.effortLevel).toBe('high');
     expect(sessions[1]?.id).toBe('sess_old');
   });
 

@@ -124,6 +124,21 @@ function makeVm(primaryMode: 'warm' | 'cold'): SidebarViewModel {
       transportHint: '当前仅支持到期前弹窗提醒与一键复制短句，暂不自动向对话发消息',
       promptText: '收到',
     },
+    autoRetry: {
+      enabled: true,
+      autoSendSupported: true,
+      consecutiveRetries: 0,
+      maxRetries: 3,
+      totalSessionRetries: 0,
+      sessionHardLimit: 20,
+      delaySec: 5,
+      circuitTripped: false,
+      tripReason: null,
+      pauseReason: null,
+      pendingRetry: null,
+      activeInterruption: null,
+      promptText: 'continue',
+    },
     handoff: {
       primaryMode,
       modifiedFileCount: 3,
@@ -246,7 +261,7 @@ describe('Webview renderers', () => {
     expect(mcpHtml).toContain('11.3k');
   });
 
-  it('renders 6-cause miss attribution row, drift breakdown, MISS tooltip attribution, and short-gap cold banner in turnStrip', () => {
+  it('renders 7-cause miss attribution row, effort_change label, drift breakdown, MISS tooltip attribution, and short-gap cold banner in turnStrip', () => {
     const turns = [
       {
         turnIndex: 1,
@@ -286,11 +301,12 @@ describe('Webview renderers', () => {
     ];
 
     const html = renderTurnStrip(turns, {
-      totalMisses: 2,
+      totalMisses: 3,
       byCause: {
         ttl_idle_expiry: 0,
         compaction_or_truncation: 1,
         model_switch: 0,
+        effort_change: 1,
         system_injection: 0,
         multimodal_media: 0,
         prefix_drift: 1,
@@ -314,6 +330,7 @@ describe('Webview renderers', () => {
     expect(html).toContain('TTL过期');
     expect(html).toContain('压缩');
     expect(html).toContain('切模型');
+    expect(html).toContain('思考强度');
     expect(html).toContain('系统注入');
     expect(html).toContain('多模态');
     expect(html).toContain('原因未定');
@@ -418,5 +435,72 @@ describe('Webview renderers', () => {
     expect(emptyCompHtml).toContain('约 0 tok（对话 0 + 固定提示词 0）');
     expect(emptyCompHtml).toContain('kc-stack-empty');
     expect(emptyCompHtml).not.toContain('kc-stack-seg');
+  });
+
+  it('renders merged 缓存保活和异常中断继续 card with default-ON auto-retry, countdown banner, fatal circuit alert, and XSS escaping', () => {
+    const baseVm = makeVm('warm');
+    const pendingVm: SidebarViewModel = {
+      ...baseVm,
+      keepalive: {
+        ...baseVm.keepalive,
+        autoSendSupported: true,
+        transportLabel: '',
+      },
+      autoRetry: {
+        ...baseVm.autoRetry,
+        enabled: true,
+        consecutiveRetries: 1,
+        maxRetries: 5,
+        totalSessionRetries: 2,
+        delaySec: 10,
+        pendingRetry: {
+          interruptionId: 'exec-1',
+          errorType: 'ConnectionResetError',
+          errorLabel: '网络连接中断',
+          message: '<script>xss()</script>',
+          delaySec: 10,
+          scheduledAtMs: 1_124_000,
+          attemptNumber: 2,
+        },
+        activeInterruption: {
+          id: 'exec-1',
+          eventIndex: 5,
+          occurredAtMs: 1_114_000,
+          stopReason: 'error',
+          errorType: 'ConnectionResetError',
+          message: '<script>xss()</script>',
+          category: 'retryable_network',
+          retryable: true,
+          label: '网络连接中断',
+        },
+      },
+    };
+
+    const html = renderKeepaliveBar(pendingVm, 1_120_000);
+    expect(html).toContain('缓存保活和异常中断继续');
+    expect(html).toContain('id="kc-ar-toggle"');
+    expect(html).toContain('异常中断自动继续');
+    expect(html).toContain('连续已重试 1 / 5');
+    expect(html).toContain('id="kc-ar-delay"');
+    expect(html).toContain('id="kc-ar-max"');
+    expect(html).toContain('id="kc-ar-cancel"');
+    expect(html).toContain('id="kc-ar-now"');
+    expect(html).toContain('检测到 网络连接中断');
+    expect(html).toContain('4s');
+    expect(html).toContain('发送 continue');
+    expect(html).not.toContain('<script>xss()</script>');
+
+    const fatalVm: SidebarViewModel = {
+      ...pendingVm,
+      autoRetry: {
+        ...pendingVm.autoRetry,
+        enabled: false,
+        pendingRetry: null,
+        circuitTripped: true,
+        tripReason: '检测到不可重试错误（额度已达上限），自动继续已熔断停用',
+      },
+    };
+    const fatalHtml = renderKeepaliveBar(fatalVm, 1_120_000);
+    expect(fatalHtml).toContain('检测到不可重试错误（额度已达上限），自动继续已熔断停用');
   });
 });

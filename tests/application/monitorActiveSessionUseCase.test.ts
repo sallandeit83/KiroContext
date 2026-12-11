@@ -54,9 +54,9 @@ describe('MonitorActiveSessionUseCase', () => {
     expect(state.modifiedFiles).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts']);
     expect(state.cacheReport.kpi.hitCount).toBe(1);
     expect(state.cacheReport.kpi.missCount).toBe(1);
-    expect(state.ttlWindow.ttlSec).toBe(310);
+    expect(state.ttlWindow.ttlSec).toBe(300);
     expect(state.ttlWindow.source).toBe('session');
-    expect(state.remainingTtlSec).toBe(250);
+    expect(state.remainingTtlSec).toBe(240);
     expect(state.ttlHealth).toBe('safe');
 
     const persisted = await store.load('claude-opus-5.5');

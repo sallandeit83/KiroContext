@@ -198,6 +198,33 @@ function bindEvents(): void {
     vscodeApi.postMessage({ type: 'copyKeepalivePrompt' });
   });
 
+  document.getElementById('kc-ar-toggle')?.addEventListener('change', (e) => {
+    const checkbox = e.currentTarget as HTMLInputElement;
+    vscodeApi.postMessage({ type: 'toggleAutoRetry', enabled: checkbox.checked });
+  });
+
+  document.getElementById('kc-ar-delay')?.addEventListener('change', (e) => {
+    const select = e.currentTarget as HTMLSelectElement;
+    vscodeApi.postMessage({ type: 'updateAutoRetryConfig', delaySec: Number(select.value) });
+  });
+
+  document.getElementById('kc-ar-max')?.addEventListener('change', (e) => {
+    const select = e.currentTarget as HTMLSelectElement;
+    vscodeApi.postMessage({ type: 'updateAutoRetryConfig', maxRetries: Number(select.value) });
+  });
+
+  document.getElementById('kc-ar-cancel')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'cancelAutoRetryPending' });
+  });
+
+  document.getElementById('kc-ar-reset')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'resetAutoRetry' });
+  });
+
+  document.getElementById('kc-ar-now')?.addEventListener('click', () => {
+    vscodeApi.postMessage({ type: 'sendContinueNow' });
+  });
+
   document.getElementById('kc-warm-path')?.addEventListener('input', (e) => {
     const input = e.currentTarget as HTMLInputElement;
     handoffUi = { ...handoffUi, warmOutputPath: input.value };
@@ -265,13 +292,25 @@ window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) =
   }
 });
 
-// Smooth 1-second TTL ticker: patch only the TTL slot when layout mode is unchanged
+// Smooth 1-second TTL & auto-retry countdown ticker: patch only lightweight slots
 // so scrollable previews, text selections, and form controls are never disrupted.
 window.setInterval(() => {
-  if (!currentVm?.hasSession || !currentVm.ttl || currentVm.ttl.lastLlmAtMs === null) {
+  if (!currentVm?.hasSession) {
     return;
   }
-  const { effectiveVm, liveRemainingSec, primaryMode } = buildEffectiveVm(currentVm, Date.now());
+  const nowMs = Date.now();
+  const pendingRetry = currentVm.autoRetry.pendingRetry;
+  if (pendingRetry) {
+    const countdownEl = document.getElementById('kc-ar-countdown');
+    if (countdownEl) {
+      const remainSec = Math.max(0, Math.ceil((pendingRetry.scheduledAtMs - nowMs) / 1000));
+      countdownEl.textContent = `${remainSec}s`;
+    }
+  }
+  if (!currentVm.ttl || currentVm.ttl.lastLlmAtMs === null) {
+    return;
+  }
+  const { effectiveVm, liveRemainingSec, primaryMode } = buildEffectiveVm(currentVm, nowMs);
   const ttlSlot = document.getElementById('kc-ttl-slot');
   if (ttlSlot && primaryMode === lastRenderedPrimaryMode) {
     ttlSlot.innerHTML = renderTtlCard(effectiveVm, liveRemainingSec);

@@ -25,5 +25,6 @@ describe('VsCodeCalibrationStore', () => {
     const loaded = await store.load('claude-opus-5.5');
     expect(loaded?.observations).toHaveLength(1);
     expect(loaded?.observations[0]?.gapSec).toBe(280);
+    expect(backing.has('kiroContext.ttlCalibration.v3.claude-opus-5.5')).toBe(true);
   });
 });

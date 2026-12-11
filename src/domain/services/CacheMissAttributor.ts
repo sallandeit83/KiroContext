@@ -29,6 +29,7 @@ export function createEmptyMissAttribution(): CacheMissAttributionSummary {
       ttl_idle_expiry: 0,
       compaction_or_truncation: 0,
       model_switch: 0,
+      effort_change: 0,
       system_injection: 0,
       multimodal_media: 0,
       prefix_drift: 0,
@@ -60,6 +61,7 @@ export class CacheMissAttributor {
       ttl_idle_expiry: 0,
       compaction_or_truncation: 0,
       model_switch: 0,
+      effort_change: 0,
       system_injection: 0,
       multimodal_media: 0,
       prefix_drift: 0,
@@ -174,10 +176,14 @@ export class CacheMissAttributor {
     if (signals?.modelSwitched) {
       return 'model_switch';
     }
+    if (signals?.effortChanged) {
+      return 'effort_change';
+    }
     if (signals?.hasCompaction || (turn.prevContextPct > 0 && turn.contextPct < turn.prevContextPct - 2)) {
       return 'compaction_or_truncation';
     }
-    if (turn.stepGapSec !== null && turn.stepGapSec >= effectiveTtlSec) {
+    const effectiveGapSec = turn.calibrationGapSec ?? turn.stepGapSec;
+    if (effectiveGapSec !== null && effectiveGapSec >= effectiveTtlSec) {
       return 'ttl_idle_expiry';
     }
     if (signals?.hasMultimodalMedia) {

@@ -80,9 +80,9 @@ export class MonitorActiveSessionUseCase {
     });
 
     const newObservations: TtlObservation[] = cacheReport.turns
-      .filter((t) => t.isCalibrationCandidate && t.stepGapSec !== null && (t.verdict === 'HIT' || t.verdict === 'MISS'))
+      .filter((t) => t.isCalibrationCandidate && (t.calibrationGapSec ?? t.stepGapSec) !== null && (t.verdict === 'HIT' || t.verdict === 'MISS'))
       .map((t) => ({
-        gapSec: t.stepGapSec!,
+        gapSec: (t.calibrationGapSec ?? t.stepGapSec)!,
         outcome: t.verdict as 'HIT' | 'MISS',
         observedAtMs: t.timestampMs,
         sessionId: input.session.id,

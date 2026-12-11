@@ -151,12 +151,17 @@ describe('CacheEstimator', () => {
       { type: 'assistant', timestampMs: t0 + 119_000, operationType: 'Reasoning', content: 'r4', chars: 2, cjkChars: 0, reasoningModelId: 'claude-sonnet-5.5' },
       { type: 'credit_split', timestampMs: t0 + 120_000, main: 9.25, delegated: 0, auxiliary: 0 },
       { type: 'context_usage', timestampMs: t0 + 120_005, usagePercentage: 21.0 },
+      // Step 5 (MISS after 40s due to effort_level_change high -> medium, NOT calibration candidate)
+      { type: 'effort_level_change', timestampMs: t0 + 150_000, previousEffortLevel: 'high', effortLevel: 'medium' },
+      { type: 'assistant', timestampMs: t0 + 159_000, operationType: 'Say', content: 'OK', chars: 2, cjkChars: 0 },
+      { type: 'credit_split', timestampMs: t0 + 160_000, main: 10.95, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 160_005, usagePercentage: 21.1 },
     ];
 
     const estimator = new CacheEstimator();
     const report = estimator.evaluate('claude-opus-5.5', events);
 
-    expect(report.turns).toHaveLength(4);
+    expect(report.turns).toHaveLength(5);
     expect(report.turns[1]?.verdict).toBe('MISS');
     expect(report.turns[1]?.missCause).toBe('multimodal_media');
     expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
@@ -169,11 +174,17 @@ describe('CacheEstimator', () => {
     expect(report.turns[3]?.missCause).toBe('model_switch');
     expect(report.turns[3]?.isCalibrationCandidate).toBe(false);
 
-    expect(report.missAttribution.totalMisses).toBe(3);
+    expect(report.turns[4]?.verdict).toBe('MISS');
+    expect(report.turns[4]?.missCause).toBe('effort_change');
+    expect(report.turns[4]?.signals?.effortChanged).toBe(true);
+    expect(report.turns[4]?.isCalibrationCandidate).toBe(false);
+
+    expect(report.missAttribution.totalMisses).toBe(4);
     expect(report.missAttribution.byCause).toEqual({
       ttl_idle_expiry: 0,
       compaction_or_truncation: 0,
       model_switch: 1,
+      effort_change: 1,
       system_injection: 1,
       multimodal_media: 1,
       prefix_drift: 0,
@@ -313,5 +324,114 @@ describe('CacheEstimator', () => {
 
     expect(report.kpi.isEstimated).toBe(true);
     expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
+  });
+
+  it('excludes model thinking/generation duration from calibrationGapSec using request trigger timestamp', () => {
+    const t0 = Date.parse('2026-12-10T07:23:40.000Z');
+    // Real pattern from sess_9d431462 L296:
+    // prev credit_split at t0, user sends next prompt at t0 + 296.3s, model thinks/generates for 25.7s,
+    // credit_split lands at t0 + 322.0s.
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 26.01, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 15.3 },
+      { type: 'user', timestampMs: t0 + 296_000, content: '开始执行', chars: 4, cjkChars: 4 },
+      { type: 'turn_start', timestampMs: t0 + 296_300 },
+      {
+        type: 'assistant',
+        timestampMs: t0 + 320_000,
+        operationType: 'Reasoning',
+        content: 'x'.repeat(800),
+        chars: 800,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 322_000, main: 26.79, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 322_005, usagePercentage: 15.4 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns).toHaveLength(2);
+    expect(report.turns[1]?.verdict).toBe('HIT');
+    expect(report.turns[1]?.stepGapSec).toBeCloseTo(322, 0);
+    expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(296.3, 1);
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(true);
+  });
+
+  it('uses the latest tool_result timestamp as request trigger for calibrationGapSec during tool loops', () => {
+    const t0 = Date.parse('2026-12-10T08:00:00.000Z');
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 10.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 20.0 },
+      { type: 'tool_result', timestampMs: t0 + 100_000, toolCallId: 'tc1', chars: 50, cjkChars: 0, success: true },
+      { type: 'tool_result', timestampMs: t0 + 280_000, toolCallId: 'tc2', chars: 50, cjkChars: 0, success: true },
+      { type: 'credit_split', timestampMs: t0 + 310_000, main: 10.72, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 310_005, usagePercentage: 20.1 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns[1]?.stepGapSec).toBeCloseTo(310, 0);
+    expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(280, 0);
+  });
+
+  it('does not let a pre-credit_split tool_result overwrite the current step request trigger', () => {
+    const t0 = Date.parse('2026-12-10T08:34:28.000Z');
+    // Real pattern from sess_7d08adae Turn 23:
+    // prev credit_split at t0, user sends next prompt at t0 + 365.5s, model thinks & emits tool_call,
+    // fast tool_result lands BEFORE credit_split at t0 + 381.1s, credit_split lands at t0 + 381.2s.
+    const events: ParsedSessionEvent[] = [
+      { type: 'credit_split', timestampMs: t0, main: 10.7, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 9.56 },
+      { type: 'user', timestampMs: t0 + 365_500, content: '继续排查', chars: 4, cjkChars: 4 },
+      { type: 'turn_start', timestampMs: t0 + 365_550 },
+      {
+        type: 'assistant',
+        timestampMs: t0 + 380_300,
+        operationType: 'Reasoning',
+        content: 'x'.repeat(600),
+        chars: 600,
+        cjkChars: 0,
+      },
+      {
+        type: 'tool_call',
+        timestampMs: t0 + 381_100,
+        toolCallId: 'tc1',
+        toolName: 'mcp_fast_batch_search',
+        argsChars: 120,
+        argsCjkChars: 0,
+      },
+      {
+        type: 'tool_result',
+        timestampMs: t0 + 381_150,
+        toolCallId: 'tc1',
+        chars: 500,
+        cjkChars: 0,
+        success: true,
+      },
+      { type: 'credit_split', timestampMs: t0 + 381_200, main: 12.11, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 381_205, usagePercentage: 9.68 },
+      // Next step triggered by tc1's tool_result at t0 + 381.15s, completes 12s later
+      {
+        type: 'assistant',
+        timestampMs: t0 + 392_000,
+        operationType: 'Say',
+        content: 'done',
+        chars: 4,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 393_200, main: 12.45, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 393_205, usagePercentage: 9.8 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns).toHaveLength(3);
+    expect(report.turns[1]?.verdict).toBe('MISS');
+    expect(report.turns[1]?.stepGapSec).toBeCloseTo(381.2, 1);
+    expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(365.5, 1);
+    expect(report.turns[2]?.stepGapSec).toBeCloseTo(12, 0);
   });
 });

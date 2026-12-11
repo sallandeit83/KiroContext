@@ -9,7 +9,7 @@
 - **Kiro IDE**：底层 VS Code 版本需满足 `^1.95.0`（已在 Kiro `v1.6.8` 实测通过）。
 - **Node.js 运行时**（用于 Context-Care MCP）：`fast` 需 Node.js `20+`，`context` 需 Node.js `22.16+` / `24+`（内置 `node:sqlite`，**无需预先安装 Antigravity 或 `agy-dart`**）。
 - **安装包（`.vsix`）**：
-  - **直接使用现成包**：项目根目录已提供打包好的 `kiro-context-0.1.2.vsix`（版本号以实际文件名为准）。
+  - **直接使用现成包**：项目根目录已提供打包好的 `kiro-context-0.1.3.vsix`（版本号以实际文件名为准）。
   - **自行从源码打包**（可选，需 Node.js 20+）：
     ```powershell
     npm install
@@ -27,7 +27,7 @@
 2. 点击左侧活动栏（Activity Bar）的 **Extensions（扩展）** 图标，或按快捷键 `Ctrl+Shift+X`（macOS 为 `Cmd+Shift+X`）。
 3. 点击扩展面板右上角的 **`...`**（视图和更多操作 / *Views and More Actions*）。
 4. 在下拉菜单中选择 **Install from VSIX...（从 VSIX 安装...）**。
-5. 在弹出的文件选择窗口中，定位并选中 `kiro-context-0.1.1.vsix`，点击 **Install（安装）**。
+5. 在弹出的文件选择窗口中，定位并选中 `kiro-context-0.1.3.vsix`，点击 **Install（安装）**。
 6. 等待右下角弹出「已完成安装」通知即可；若左侧活动栏未立即出现图标，按 `Ctrl+Shift+P` 执行 `Developer: Reload Window` 重载窗口。
 
 ![从 VSIX 安装扩展入口](./images/01-install-from-vsix.png)
@@ -35,7 +35,7 @@
 ### 方式二：直接拖拽 `.vsix` 文件安装
 
 1. 在 Kiro IDE 中打开 **Extensions（扩展）** 侧边栏（`Ctrl+Shift+X`）。
-2. 在系统文件资源管理器中找到 `kiro-context-0.1.1.vsix`，直接将其**拖入 Kiro 的扩展列表区域**并松开鼠标。
+2. 在系统文件资源管理器中找到 `kiro-context-0.1.3.vsix`，直接将其**拖入 Kiro 的扩展列表区域**并松开鼠标。
 3. 等待右下角提示安装完成即可。
 
 ### 方式三：通过命令行一键安装
@@ -43,13 +43,13 @@
 如果系统 `PATH` 中已配置 `kiro` 命令，可直接在项目根目录打开终端执行：
 
 ```powershell
-kiro --install-extension .\kiro-context-0.1.1.vsix
+kiro --install-extension .\kiro-context-0.1.3.vsix
 ```
 
 如果之前已安装过同版本并希望覆盖重装，追加 `--force` 参数：
 
 ```powershell
-kiro --install-extension .\kiro-context-0.1.1.vsix --force
+kiro --install-extension .\kiro-context-0.1.3.vsix --force
 ```
 
 ---
@@ -60,7 +60,7 @@ kiro --install-extension .\kiro-context-0.1.1.vsix --force
 
 1. **左侧活动栏图标**：左侧活动栏会出现 **Kiro Context** 图标，点击即可展开监控侧边栏，查看：
    - 提示词缓存 TTL 倒计时与核心 KPI（命中率、估算节省、缓存失效与重填浪费）；
-   - 上下文 6 类构成堆叠条与近 15 轮缓存命中色块条；
+   - 上下文 7 类构成堆叠条与近 15 轮缓存命中色块条；
    - 自动续温（Keepalive）控制区（默认关闭）；
    - 双模式手动 Handoff（当前会话交接 / 新会话接续）一键复制区；
    - Context-Care MCP（`fast` / `context`）状态条。

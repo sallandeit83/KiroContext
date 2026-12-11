@@ -33,9 +33,24 @@ export class StatusBarController implements vscode.Disposable {
     readonly contextPct: number;
     readonly keepaliveEnabled: boolean;
     readonly activityPhase?: LlmActivityPhase;
+    readonly autoRetryPendingSec?: number | null;
+    readonly autoRetryErrorLabel?: string | null;
   }): void {
     const ctxText = `${params.contextPct.toFixed(1)}%`;
     const kaBadge = params.keepaliveEnabled ? ' · KA' : '';
+
+    if (
+      typeof params.autoRetryPendingSec === 'number' &&
+      Number.isFinite(params.autoRetryPendingSec) &&
+      params.autoRetryPendingSec >= 0
+    ) {
+      const waitSec = Math.max(0, Math.ceil(params.autoRetryPendingSec));
+      const errNote = params.autoRetryErrorLabel ? `（${params.autoRetryErrorLabel}）` : '';
+      this.item.text = `$(sync~spin) ${waitSec}s 后自动继续 | Ctx ${ctxText}`;
+      this.item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      this.item.tooltip = `KiroContext · ${params.title}\n检测到异常中断${errNote}，将在 ${waitSec}s 后自动发送 continue\n点击打开侧边栏可取消本次重试`;
+      return;
+    }
 
     if (params.activityPhase === 'llm_streaming') {
       this.item.text = `$(sync~spin) 响应中 · 缓存活跃 | Ctx ${ctxText}${kaBadge}`;

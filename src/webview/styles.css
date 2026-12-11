@@ -535,6 +535,27 @@ body {
   color: var(--vscode-foreground);
 }
 
+.kc-divider {
+  height: 1px;
+  background: var(--kc-border);
+  margin: 2px 0;
+}
+
+.kc-retry-banner,
+.kc-retry-pause {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(210, 153, 34, 0.45);
+  background: rgba(210, 153, 34, 0.14);
+  color: var(--vscode-foreground);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .kc-toast-info {
   background: rgba(46, 160, 67, 0.2);
   border: 1px solid rgba(46, 160, 67, 0.45);

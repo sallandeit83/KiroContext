@@ -163,6 +163,12 @@ export class KiroSessionLocator implements SessionSourcePort {
       ? toStringArray(getOwn(json, 'workspacePaths'))
       : [...(fallback?.workspacePaths ?? [])];
 
+    const rawEffortLevel = json ? getOwn(json, 'effortLevel') : undefined;
+    const effortLevel =
+      typeof rawEffortLevel === 'string' && rawEffortLevel.trim()
+        ? rawEffortLevel.trim().toLowerCase()
+        : fallback?.effortLevel;
+
     return {
       id,
       workspaceHash: fallback?.workspaceHash ?? '',
@@ -172,6 +178,7 @@ export class KiroSessionLocator implements SessionSourcePort {
         id,
       modelId,
       modelDisplay,
+      ...(effortLevel ? { effortLevel } : {}),
       workspacePaths: workspacePaths.length > 0 ? workspacePaths : [...(fallback?.workspacePaths ?? [])],
       status:
         (json && typeof getOwn(json, 'status') === 'string' ? getOwn<string>(json, 'status') : undefined) ??
