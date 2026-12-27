@@ -26,6 +26,8 @@ import {
 import { getEffectiveConfig } from "./config.js";
 import { detectSensitiveFile, redactSecrets } from "./security.js";
 import { sha256Hex, truncateUtf8Safe } from "./stable-json.js";
+import { checkCommandPreview } from "./failure-anchors.js";
+import { restoreLegacyCheckpoint } from "./session-recovery.js";
 
 export const MEMORY_SOURCE_PREFIX = "mem:";
 export const MEMORY_SESSION_PREFIX = "memory:";
@@ -287,15 +289,30 @@ function resolveDeepestExistingCanonical(targetPath) {
   const tail = [];
   while (true) {
     try {
-      fs.lstatSync(cursor);
-      const realBase = resolveCanonicalIfExists(cursor);
+      const real =
+        typeof fs.realpathSync.native === "function"
+          ? fs.realpathSync.native(cursor)
+          : fs.realpathSync(cursor);
+      let realBase = real;
+      if (process.platform === "win32") {
+        const m = real.match(/^\\\\\?\\([a-zA-Z]:\\.*)$/);
+        if (m) realBase = m[1];
+      }
       return tail.length > 0 ? path.join(realBase, ...tail.reverse()) : realBase;
     } catch (err) {
-      if (err?.code !== "ENOENT") return path.resolve(targetPath);
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return path.resolve(targetPath);
-      tail.push(path.basename(cursor));
-      cursor = parent;
+      if (err?.code === "ENOENT" || isWinTransientLockError(err)) {
+        try {
+          if (fs.lstatSync(cursor).isSymbolicLink()) {
+            return path.resolve(targetPath);
+          }
+        } catch {}
+        const parent = path.dirname(cursor);
+        if (parent === cursor) return path.resolve(targetPath);
+        tail.push(path.basename(cursor));
+        cursor = parent;
+        continue;
+      }
+      return path.resolve(targetPath);
     }
   }
 }
@@ -316,11 +333,9 @@ function ensureSafeChildInRoot(memoryRoot, targetPath) {
   }
 
   try {
-    if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedTarget)) {
-      const realRoot = resolveCanonicalIfExists(resolvedRoot);
-      const realTarget = resolveCanonicalIfExists(resolvedTarget);
-      if (!isPathInsideOrEqual(realTarget, realRoot)) return false;
-    }
+    const realRoot = resolveDeepestExistingCanonical(resolvedRoot);
+    const realTarget = resolveDeepestExistingCanonical(resolvedTarget);
+    if (!isPathInsideOrEqual(realTarget, realRoot)) return false;
   } catch {
     return false;
   }
@@ -1245,9 +1260,9 @@ export function normalizePitfallAnchor(raw) {
     .toLowerCase();
 }
 
-function computePitfallSlot(kindLabel, cmd, anchor) {
+function computePitfallSlot(kindLabel, cmd, anchor, key = "") {
   const normKind = String(kindLabel || "pitfall").trim().toLowerCase();
-  const normCmd = normalizePitfallAnchor(String(cmd || ""));
+  const normCmd = key || normalizePitfallAnchor(String(cmd || ""));
   const normAnchor = normalizePitfallAnchor(String(anchor || ""));
   return `pitfall:${sha256Hex(`${normKind}|${normCmd}|${normAnchor}`).slice(0, 12)}`;
 }
@@ -1431,10 +1446,14 @@ function normalizeDistillEntries({
     ["build", checkpoint?.lastBuild]
   ]) {
     if (!slot || typeof slot !== "object") continue;
-    const cmd = flattenLine(slot.command || kindLabel, 110);
-    const coveredCmds = new Set();
-    const coveredKeys = new Set();
+    // The fingerprint and replacement slot must agree before either preview
+    // is shortened. The most recent command can itself be a short summary.
+    const pending = Array.isArray(slot.unresolvedFailures) ? slot.unresolvedFailures : [];
+    const primary = slot.checkKey && pending.find(f => f?.checkKey === slot.checkKey);
+    const preview = (f, bytes) => checkCommandPreview(
+      flattenLine(f.command || f.name || kindLabel, Number.MAX_SAFE_INTEGER), bytes, f.checkKey);
     if (!slot.ok) {
+      const cmd = preview(primary || slot, 110);
       const anchor = pickFailureAnchor(slot);
       const exitSuffix = isFiniteExplicitNumber(slot.exitCode) ? ` (exit ${Number(slot.exitCode)})` : "";
       const lines = [`**Check**: ${kindLabel.toUpperCase()} FAIL${exitSuffix} ${wrapInlineCode(cmd)}`];
@@ -1446,21 +1465,15 @@ function normalizeDistillEntries({
         "pitfalls",
         `${kindLabel} failure: ${cmd}`,
         lines,
-        `fail|${kindLabel}|${cmd}|${isFiniteExplicitNumber(slot.exitCode) ? Number(slot.exitCode) : ""}|${anchor}|${convFpId}|${dateTag}`,
-        computePitfallSlot(kindLabel, cmd, anchor)
+        `fail|${kindLabel}|${slot.checkKey || cmd}|${isFiniteExplicitNumber(slot.exitCode) ? Number(slot.exitCode) : ""}|${anchor}|${convFpId}|${dateTag}`,
+        computePitfallSlot(kindLabel, cmd, anchor, slot.checkKey)
       );
-      coveredCmds.add(cmd.toLowerCase());
-      if (typeof slot.checkKey === "string" && slot.checkKey.trim()) {
-        coveredKeys.add(slot.checkKey.trim().toLowerCase());
-      }
     }
-    if (Array.isArray(slot.unresolvedFailures) && slot.unresolvedFailures.length > 0) {
-      for (const uf of slot.unresolvedFailures.slice(0, 2)) {
-        const uCmd = flattenLine(uf?.command || uf?.name || kindLabel, 100);
-        const uKey = typeof uf?.checkKey === "string" ? uf.checkKey.trim().toLowerCase() : "";
-        if ((uKey && coveredKeys.has(uKey)) || (uCmd && coveredCmds.has(uCmd.toLowerCase()))) {
-          continue;
-        }
+    if (pending.length) {
+      for (const uf of pending.slice(0, 2)) {
+        if (!uf || (!slot.ok && (uf.checkKey && slot.checkKey
+          ? uf.checkKey === slot.checkKey : uf.command === slot.command))) continue;
+        const uCmd = preview(uf, 100);
         const uAnchor = pickFailureAnchor(uf);
         const uLines = [`**Unresolved ${kindLabel.toUpperCase()}**: ${wrapInlineCode(uCmd)}`];
         if (uAnchor) uLines.push(`**Error**: ${uAnchor}`);
@@ -1468,8 +1481,8 @@ function normalizeDistillEntries({
           "pitfalls",
           `unresolved ${kindLabel}: ${uCmd}`,
           uLines,
-          `unres|${kindLabel}|${uCmd}|${uAnchor}|${convFpId}|${dateTag}`,
-          computePitfallSlot(`unres-${kindLabel}`, uCmd, uAnchor)
+          `unres|${kindLabel}|${uf.checkKey || uCmd}|${uAnchor}|${convFpId}|${dateTag}`,
+          computePitfallSlot(`unres-${kindLabel}`, uCmd, uAnchor, uf.checkKey)
         );
       }
     }
@@ -2036,6 +2049,7 @@ export function distillSessionToMemory({
     typeof sessionId === "string" && sessionId.trim() ? sessionId.trim() : effectiveConvId || "default";
 
   let cp = checkpoint;
+  let checkpointSessionId = effectiveSid;
   if (!cp && store && typeof store.getSessionCheckpoint === "function") {
     try {
       cp = store.getSessionCheckpoint(effectiveSid);
@@ -2047,6 +2061,7 @@ export function distillSessionToMemory({
         const convCp = store.getSessionCheckpoint(effectiveConvId);
         if (convCp && (convCp.modifiedFileCount > 0 || convCp.lastTest || convCp.lastBuild)) {
           cp = convCp;
+          checkpointSessionId = effectiveConvId;
         }
       }
     } catch {
@@ -2058,6 +2073,8 @@ export function distillSessionToMemory({
 
   // Fast fingerprint skip so repeated Stop / handoff ticks without checkpoint/artifact delta cost <1ms
   const fpMetaKey = effectiveConvId ? `memory_distill_fp:${effectiveConvId}` : "";
+  const checks = [cp?.lastTest, cp?.lastBuild].map(slot =>
+    Array.isArray(slot?.unresolvedFailures) ? slot.unresolvedFailures.slice(0, 2).map(f => f?.checkKey) : []);
   const stateFp = sha256Hex(
     JSON.stringify({
       root: root.memoryRoot,
@@ -2065,6 +2082,8 @@ export function distillSessionToMemory({
       cpMod: cp?.modifiedFileCount || 0,
       tAt: cp?.lastTest?.at || "",
       bAt: cp?.lastBuild?.at || "",
+      // Revisit old pending checks once, without invalidating unrelated memories.
+      checks: checks.some(items => items.length) ? checks : undefined,
       brainSig: brain.mtimeSig,
       stall: stallContext?.causeId || ""
     })
@@ -2107,7 +2126,10 @@ export function distillSessionToMemory({
     trigger,
     conversationId: effectiveConvId || effectiveSid,
     workspaceHash: root.workspaceHash,
-    checkpoint: cp,
+    checkpoint: restoreLegacyCheckpoint(effectiveConvId, cp, {
+      checkpointSessionId, brainRoots,
+      includeDefaultRoots: !process.env.NODE_TEST_CONTEXT && process.env.AGY_DART_TEST_DISABLE_DEFAULT_BRAIN_ROOTS !== "1"
+    }),
     brain,
     stallContext,
     gitInfo,

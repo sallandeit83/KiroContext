@@ -2,7 +2,7 @@
   "name": "kiro-context",
   "displayName": "Kiro Context",
   "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "kiro-context-local",
   "license": "MIT",
   "engines": {
@@ -67,7 +67,7 @@
         "kiroContext.contextCarePath": {
           "type": "string",
           "default": "",
-          "description": "可选：自定义 Context-Care MCP 服务端根目录路径（留空默认开箱使用插件内置 fast v0.3.5 + context v1.21.15）"
+          "description": "可选：自定义 Context-Care MCP 服务端根目录路径（留空默认开箱使用插件内置 fast v0.4.1 + context v1.22.17）"
         },
         "kiroContext.coldHandoffMaxChars": {
           "type": "number",
@@ -87,8 +87,8 @@
           "type": "number",
           "default": 2,
           "minimum": 1,
-          "maximum": 10,
-          "description": "单会话最大续温次数上限（默认 2 次，贴近回本点）"
+          "maximum": 5,
+          "description": "单会话最大续温次数上限（默认 2 次，最多 5 次）"
         },
         "kiroContext.explicitTtlSec": {
           "type": "number",

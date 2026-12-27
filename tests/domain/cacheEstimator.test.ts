@@ -434,4 +434,66 @@ describe('CacheEstimator', () => {
     expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(365.5, 1);
     expect(report.turns[2]?.stepGapSec).toBeCloseTo(12, 0);
   });
+
+  it('uses prev requestStartMs as MISS calibrationGapSec origin so prior generation time does not fake sub-TTL expiry', () => {
+    // Real pattern from sess_17f004ae Turn 43 -> Turn 44:
+    // Turn 43 starts at t0 (cache prefill/refresh), takes 19s to complete at t0 + 19s.
+    // Turn 44 starts at t0 + 313s (294s after Turn 43 completion, 313s after Turn 43 start) and MISSes.
+    const t0 = Date.parse('2026-12-12T14:39:32.938Z');
+    const events: ParsedSessionEvent[] = [
+      { type: 'user', timestampMs: t0 - 12, content: 'turn 43 question', chars: 16, cjkChars: 0 },
+      { type: 'turn_start', timestampMs: t0 },
+      {
+        type: 'assistant',
+        timestampMs: t0 + 10_672,
+        operationType: 'Reasoning',
+        content: 'r'.repeat(600),
+        chars: 600,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 18_947, main: 20.6676, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 18_948, usagePercentage: 12.1968 },
+      { type: 'user', timestampMs: t0 + 313_005, content: 'turn 44 follow-up', chars: 17, cjkChars: 0 },
+      { type: 'turn_start', timestampMs: t0 + 313_023 },
+      {
+        type: 'assistant',
+        timestampMs: t0 + 319_700,
+        operationType: 'Reasoning',
+        content: 'r'.repeat(941),
+        chars: 941,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 320_467, main: 22.2787, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 320_469, usagePercentage: 12.2509 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns).toHaveLength(2);
+    expect(report.turns[1]?.verdict).toBe('MISS');
+    // MISS upper bound must measure from prev request start (t0) -> cur request start (t0 + 313.023s),
+    // not from prev completion (t0 + 18.947s) which would falsely report 294.1s (< 300s).
+    expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(313.0, 1);
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(true);
+  });
+
+  it('keeps HIT calibrationGapSec conservative from prev completion to cur request start even when prev had requestStartMs', () => {
+    const t0 = Date.parse('2026-12-12T14:32:00.000Z');
+    const events: ParsedSessionEvent[] = [
+      { type: 'turn_start', timestampMs: t0 },
+      { type: 'credit_split', timestampMs: t0 + 20_000, main: 10.0, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 20_005, usagePercentage: 10.5 },
+      { type: 'turn_start', timestampMs: t0 + 242_000 },
+      { type: 'credit_split', timestampMs: t0 + 250_000, main: 10.42, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 250_005, usagePercentage: 10.55 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-opus-5.5', events);
+
+    expect(report.turns[1]?.verdict).toBe('HIT');
+    // HIT lower bound must remain conservative: (t0 + 242s) - (t0 + 20s) = 222s
+    expect(report.turns[1]?.calibrationGapSec).toBeCloseTo(222.0, 1);
+  });
 });

@@ -246,8 +246,12 @@ describe('Webview renderers', () => {
     const kaHtml = renderKeepaliveBar(activeVm);
     expect(kaHtml).not.toContain('IDE 原生续温');
     expect(kaHtml).not.toContain('class="kc-badge');
-    expect(kaHtml).toContain('已保活 1 / 3');
+    expect(kaHtml).toContain('>1/3<');
+    expect(kaHtml).toContain('本会话已自动保活 1 / 3 次');
     expect(kaHtml).not.toContain('id="kc-ka-toggle"  disabled');
+    expect(kaHtml).not.toContain('id="kc-ka-reset"');
+    expect(kaHtml).not.toContain('id="kc-ka-copy"');
+    expect(kaHtml).not.toContain('提前 40s 弹窗');
 
     const mcpHtml = renderMcpBar(activeVm.mcpStatus);
     expect(mcpHtml).toContain('Context-Care MCP');
@@ -479,12 +483,27 @@ describe('Webview renderers', () => {
     const html = renderKeepaliveBar(pendingVm, 1_120_000);
     expect(html).toContain('缓存保活和异常中断继续');
     expect(html).toContain('id="kc-ar-toggle"');
-    expect(html).toContain('异常中断自动继续');
-    expect(html).toContain('连续已重试 1 / 5');
-    expect(html).toContain('id="kc-ar-delay"');
+    expect(html).toContain('异常中断继续');
+    expect(html).not.toContain('异常中断自动继续');
+    expect(html).not.toContain('kc-divider');
+    expect(html).toContain('上限 5 次');
+    expect(html).not.toContain('上限 8 次');
+    expect(html).not.toContain('上限 10 次');
+    expect(html).toContain('>1/5<');
+    expect(html).toContain('连续失败已重试 1 / 5 次');
     expect(html).toContain('id="kc-ar-max"');
     expect(html).toContain('id="kc-ar-cancel"');
-    expect(html).toContain('id="kc-ar-now"');
+    expect(html).not.toContain('id="kc-ar-delay"');
+    expect(html).not.toContain('id="kc-ar-reset"');
+    expect(html).not.toContain('id="kc-ar-now"');
+    expect(html).not.toContain('id="kc-ka-reset"');
+    expect(html).not.toContain('id="kc-ka-copy"');
+    // Inline placement verification: max select follows auto-keepalive toggle, lead select follows expiry alert toggle, retry max follows auto-retry toggle
+    expect(html.indexOf('id="kc-ka-toggle"')).toBeLessThan(html.indexOf('id="kc-ka-max"'));
+    expect(html.indexOf('id="kc-ka-max"')).toBeLessThan(html.indexOf('id="kc-alert-toggle"'));
+    expect(html.indexOf('id="kc-alert-toggle"')).toBeLessThan(html.indexOf('id="kc-ka-lead"'));
+    expect(html.indexOf('id="kc-ka-lead"')).toBeLessThan(html.indexOf('id="kc-ar-toggle"'));
+    expect(html.indexOf('id="kc-ar-toggle"')).toBeLessThan(html.indexOf('id="kc-ar-max"'));
     expect(html).toContain('检测到 网络连接中断');
     expect(html).toContain('4s');
     expect(html).toContain('发送 continue');

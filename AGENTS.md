@@ -2,13 +2,13 @@
 
 ## 1. 项目简介
 
-**KiroContext** 是面向本地 **Kiro IDE**（VS Code Fork）的侧边栏扩展插件（TypeScript + 原生 Webview，打包为 `.vsix`），基于 `~/.kiro/sessions/` 本地会话数据实现零侵入监控，并内置零第三方依赖的 `Context-Care MCP` 运行时（`fast` 来自 `INK-Q/agy-fast v0.3.5`，`context` 来自 `zou172866/Antigravity-agy-dart v1.21.15`，开箱即用且不依赖本机安装 `agy-dart`）。
+**KiroContext** 是面向本地 **Kiro IDE**（VS Code Fork）的侧边栏扩展插件（TypeScript + 原生 Webview，打包为 `.vsix`），基于 `~/.kiro/sessions/` 本地会话数据实现零侵入监控，并内置零第三方依赖的 `Context-Care MCP` 运行时（`fast` 来自 `INK-Q/agy-fast v0.4.1`，`context` 来自 `zou172866/Antigravity-agy-dart v1.22.17`，开箱即用且不依赖本机安装 `agy-dart`）。
 
 ### 核心功能
 1. **上下文与提示词缓存监控**：增量解析活跃会话 `messages.jsonl`，展示实证校准 TTL 倒计时、缓存命中率、估算节省/重填浪费积分、上下文 7 类构成堆叠条（1 类固定提示词 + 6 类对话内容）、近 15 轮命中状态与 7 类未命中归因（TTL 过期 / 压缩 / 切模型 / 思考强度 / 系统注入 / 多模态 / 原因未定）。
 2. **安全可控的缓存保活（Keepalive）**：默认关闭，按需开启；按 `IDE 命令 → ACP (v3) → 强提醒复制` 三轨自动适配，内置次数上限与冷失效断路器。
 3. **双模式手动 Handoff**：温热态主推「当前会话交接」（精简指令引导当前模型趁热输出交接摘要）；过期态主推「新会话接续」（纯本地零积分解析会话与 `snapshots/` 拼装紧凑接续提示词）。
-4. **Context-Care MCP 开箱内置与联动**：内置 `fast v0.3.5` 与 `context v1.21.15` 运行时（同步物化至 `~/.kiro/kiro-context-mcp/`，支持 `kiroContext.contextCarePath` 高级覆盖）、备份式增量合并 `.kiro/settings/mcp.json` 与独立 Steering 路由规则，并汇总工具过滤节省的上下文体量。
+4. **Context-Care MCP 开箱内置与联动**：内置 `fast v0.4.1` 与 `context v1.22.17` 运行时（同步物化至 `~/.kiro/kiro-context-mcp/`，支持 `kiroContext.contextCarePath` 高级覆盖）、备份式增量合并 `.kiro/settings/mcp.json` 与独立 Steering 路由规则，并汇总工具过滤节省的上下文体量。
 
 > 指标口径与安装使用说明见 [docs/METRICS_GUIDE.md](docs/METRICS_GUIDE.md) 与 [README.md](README.md)。
 

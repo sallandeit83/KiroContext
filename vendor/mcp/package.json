@@ -1,6 +1,6 @@
 {
   "name": "kiro-context-mcp-runtime",
-  "version": "1.21.15",
+  "version": "1.22.17",
   "type": "module",
   "private": true
 }

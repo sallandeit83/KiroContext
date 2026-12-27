@@ -71,12 +71,12 @@ describe('BundledMcpRuntimeSyncer', () => {
     expect(second.versions).toEqual({ fast: '0.3.5', context: '1.21.15' });
 
     // Upgrade bundled version -> should re-sync updated files into stable managedDir
-    await createMockBundle(bundledDir, 'fast-0.3.6+context-1.22.0', '0.3.6', '1.22.0');
+    await createMockBundle(bundledDir, 'fast-0.4.1+context-1.22.17', '0.4.1', '1.22.17');
     const third = await syncer.sync(bundledDir, managedDir);
     expect(third.ok).toBe(true);
     expect(third.synced).toBe(true);
-    expect(third.versions).toEqual({ fast: '0.3.6', context: '1.22.0' });
-    expect(await readFile(join(managedDir, 'fast', 'mcp-server.mjs'), 'utf8')).toBe('// fast 0.3.6');
+    expect(third.versions).toEqual({ fast: '0.4.1', context: '1.22.17' });
+    expect(await readFile(join(managedDir, 'fast', 'mcp-server.mjs'), 'utf8')).toBe('// fast 0.4.1');
   });
 
   it('returns ok=false cleanly when bundled source is missing or incomplete', async () => {

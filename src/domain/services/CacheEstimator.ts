@@ -482,12 +482,21 @@ export class CacheEstimator {
 
       const deltaCredit = Math.max(0, cur.mainCredit - prev.mainCredit);
       const stepGapSec = Math.max(0, (cur.timestampMs - prev.timestampMs) / 1000);
-      const calibrationGapSec =
+      const hasValidCurRequestStart =
         cur.requestStartMs !== undefined &&
         cur.requestStartMs >= prev.timestampMs &&
-        cur.requestStartMs <= cur.timestampMs
-          ? Math.max(0, (cur.requestStartMs - prev.timestampMs) / 1000)
-          : stepGapSec;
+        cur.requestStartMs <= cur.timestampMs;
+      const minCalibrationGapSec = hasValidCurRequestStart
+        ? Math.max(0, (cur.requestStartMs! - prev.timestampMs) / 1000)
+        : stepGapSec;
+      const hasValidPrevRequestStart =
+        prev.requestStartMs !== undefined &&
+        prev.requestStartMs <= prev.timestampMs &&
+        prev.timestampMs - prev.requestStartMs <= 600_000;
+      const maxCalibrationGapSec =
+        hasValidCurRequestStart && hasValidPrevRequestStart
+          ? Math.max(minCalibrationGapSec, (cur.requestStartMs! - prev.requestStartMs!) / 1000)
+          : minCalibrationGapSec;
       const prevPct = prev.contextPct;
       const curPct = cur.contextPct;
       const signals: TurnStepSignals = {
@@ -504,7 +513,7 @@ export class CacheEstimator {
           turnIndex,
           timestampMs: cur.timestampMs,
           stepGapSec,
-          calibrationGapSec,
+          calibrationGapSec: minCalibrationGapSec,
           prevContextPct: prevPct,
           contextPct: curPct,
           deltaCredit,
@@ -557,6 +566,12 @@ export class CacheEstimator {
           (stepProfile.wCold - Math.max(stepProfile.wWarm, adjustedSlope)) * prevPct,
         );
       }
+
+      // Bounds discipline for TTL estimation:
+      // - HIT provides a lower bound L: use conservative min gap (prev completion -> cur request start).
+      // - MISS provides an upper bound U: include prior step's generation duration (prev request start -> cur request start)
+      //   because prompt cache TTL starts when the prior request enters prefill, not when streaming finishes.
+      const calibrationGapSec = verdict === 'MISS' ? maxCalibrationGapSec : minCalibrationGapSec;
 
       const outputDominant = deltaCredit <= 0 || outputCost >= 0.6 * deltaCredit;
       const hasNonIdleCauseSignal =

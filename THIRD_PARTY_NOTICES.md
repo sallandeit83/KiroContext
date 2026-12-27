@@ -4,11 +4,11 @@ KiroContext bundles the following MIT-licensed MCP runtime components under `dis
 
 ---
 
-## 1. agy-fast (v0.3.5)
+## 1. agy-fast (v0.4.1)
 
 - **Upstream**: https://github.com/INK-Q/agy-fast
 - **Bundled artifact**: `vendor/mcp/fast/mcp-server.mjs`
-- **SHA-256**: `28d62893b72c725c0f9fca6d037e22fffb934eae9041da7b9f2c980236760754`
+- **SHA-256**: `4a51390a884f2f9fd9e676f34e35c5d112015d277d5a9058a21d593f2bd2baa9`
 - **License**: MIT
 
 ```text
@@ -37,7 +37,7 @@ SOFTWARE.
 
 ---
 
-## 2. Antigravity-agy-dart — Context MCP runtime (v1.21.15)
+## 2. Antigravity-agy-dart — Context MCP runtime (v1.22.17)
 
 - **Upstream**: https://github.com/zou172866/Antigravity-agy-dart
 - **Bundled artifacts**: `vendor/mcp/context/**`, `vendor/mcp/hooks/compile-cache.mjs`, `vendor/mcp/hooks/filter-rules.mjs`

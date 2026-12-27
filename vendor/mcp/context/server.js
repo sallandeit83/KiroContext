@@ -372,6 +372,8 @@ function buildCompactStatsModelSummary(result) {
     keptOutBytes: s.keptOutBytes || 0,
     tokensKeptOut: s.tokensKeptOut || 0,
     savingsPercent: s.savingsPercent || 0,
+    netBytes: s.netBytes,
+    tokenEstimate: s.tokenEstimate,
     uiRendered: true
   };
   if (g.totalBlocked > 0) {
@@ -392,6 +394,7 @@ function buildCompactDoctorModelSummary(result) {
   const sm = result?.safetyMonitor || {};
   const cfg = result?.config || {};
   const pf = result?.projectFilters || {};
+  const gf = result?.globalFilters || {};
   const isHealthy = Boolean(d.allOk === true || d.ok === true || String(d.status || "").toUpperCase() === "HEALTHY");
   return {
     ok: isHealthy,
@@ -410,6 +413,8 @@ function buildCompactDoctorModelSummary(result) {
     ...(cfg.error ? { configError: cfg.error } : {}),
     projectFiltersLoaded: pf.loadedCount || 0,
     projectFiltersRejected: pf.rejectedCount || 0,
+    globalFiltersLoaded: gf.loadedCount || 0,
+    globalFiltersRejected: gf.rejectedCount || 0,
     uiRendered: true
   };
 }
@@ -521,7 +526,9 @@ function requestClientRootsList(timeoutMs = 1000) {
 const MAX_TOOL_CALL_WIRE_BYTES = 8800;
 
 function sendToolCallResponse(id, response) {
-  sendResponse(id, enforceToolCallWireBudget(id, response, MAX_TOOL_CALL_WIRE_BYTES));
+  const bounded = enforceToolCallWireBudget(id, response, MAX_TOOL_CALL_WIRE_BYTES);
+  sendResponse(id, bounded);
+  return bounded;
 }
 
 function sendResponse(id, result) {
@@ -804,15 +811,18 @@ rl.on("line", async (line) => {
           params?._meta?.sessionId,
           params?.sessionId
         ];
-        const argumentIds = [toolArgs.sessionId, toolArgs.conversationId];
+        // An instruction handle cannot supersede the host's identity. Ordinary
+        // indexed sources retain explicit cross-session lookup support.
+        const instructionLookup = toolName === "ctx_search" && typeof toolArgs.sourceId === "string"
+          && toolArgs.sourceId.trim().startsWith("user-instructions:");
+        const argumentIds = instructionLookup ? [] : [toolArgs.sessionId, toolArgs.conversationId];
         // The host owns execution/index/batch attribution. Other tools support explicit cross-session queries.
         const isHostAttributed = toolName === "ctx_execute" || toolName === "ctx_index" || toolName === "ctx_batch";
         const candidates = isHostAttributed ? [...hostIds, ...argumentIds] : [...argumentIds, ...hostIds];
         const callSessionId = candidates.map(normalizeSessionId).find(Boolean) ?? null;
         const callDirectConvId =
           [
-            toolArgs.conversationId,
-            toolArgs.sessionId,
+            ...argumentIds.slice().reverse(),
             params?._meta?.conversationId,
             params?._meta?.sessionId,
             params?.sessionId
@@ -834,10 +844,26 @@ rl.on("line", async (line) => {
             },
             () => tools[toolName](toolArgs)
           );
-          sendToolCallResponse(
+          const delivered = sendToolCallResponse(
             id,
             formatToolCallResponse(toolName, result, { uiSupported: clientSupportsMcpUi })
           );
+          // Charge the caller, never the owner of a cross-session lookup.
+          // Retain only a byte count, not the query, reference or returned text.
+          if (toolName === "ctx_search" && !delivered.isError) {
+            try {
+              const caller = hostIds.map(normalizeSessionId).find(Boolean) || resolveHostSessionId();
+              const cwd = isExplicitAbsoluteCwdArg(toolArgs.cwd) ? toolArgs.cwd : resolveActiveWorkspaceCwd();
+              const sessionId = caller || callContext.run(
+                { explicitPath: isExplicitAbsoluteCwdArg(toolArgs.cwd) },
+                () => resolveSessionIdForCall(cwd, { optional: true })
+              );
+              if (sessionId) store.recordEvent({
+                sessionId, worktree: cwd, kind: "retrieval", tool: toolName,
+                returnedBytes: Buffer.byteLength(delivered.content[0].text)
+              });
+            } catch {}
+          }
         } catch (toolErr) {
           const rawErrMsg = toolErr?.message || String(toolErr);
           const safeErrMsg = isSecretRedactionEnabled()

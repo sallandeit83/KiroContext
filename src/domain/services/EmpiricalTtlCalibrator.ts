@@ -73,8 +73,15 @@ export class EmpiricalTtlCalibrator {
         ? rawMissObs.filter((o) => o.gapSec >= lowerBoundSec! * 0.85)
         : rawMissObs;
 
+    const belowDefaultMiss = validMissObs.filter((o) => o.gapSec < input.defaultTtlSec);
+
+    // Robust cold upper bound U (symmetric with aboveDefaultWarm guard):
+    // - Reject a single isolated <default cold miss (occasional early backend eviction or boundary jitter)
     let upperBoundSec: number | undefined;
-    if (validMissObs.length >= 1) {
+    if (belowDefaultMiss.length === 1) {
+      upperBoundSec =
+        validMissObs.length >= 2 ? Math.round(validMissObs[1]!.gapSec) : undefined;
+    } else if (validMissObs.length >= 1) {
       upperBoundSec = Math.round(validMissObs[0]!.gapSec);
     }
 
@@ -135,7 +142,7 @@ export class EmpiricalTtlCalibrator {
 
     // One-sided tightening when multiple cold misses fall below default TTL
     if (
-      validMissObs.length >= 2 &&
+      belowDefaultMiss.length >= 2 &&
       upperBoundSec !== undefined &&
       upperBoundSec < input.defaultTtlSec
     ) {

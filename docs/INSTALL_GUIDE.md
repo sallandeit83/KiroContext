@@ -93,7 +93,7 @@ kiro --install-extension .\kiro-context-0.1.3.vsix --force
 
 ### 可选：一键配置 Context-Care MCP（开箱即用）
 
-插件已内置零第三方依赖的 **fast MCP（`agy-fast v0.3.5`）** 与 **context MCP（`agy-dart v1.21.15`）**，**新用户无需提前安装 Antigravity 或 `agy-dart`**。在侧边栏底部的 MCP 状态条点击 **一键配置/修复**（或通过命令面板运行 `Kiro Context: 一键配置 Context-Care MCP`），插件会自动完成以下 4 项安全操作：
+插件已内置零第三方依赖的 **fast MCP（`agy-fast v0.4.1`）** 与 **context MCP（`agy-dart v1.22.17`）**，**新用户无需提前安装 Antigravity 或 `agy-dart`**。在侧边栏底部的 MCP 状态条点击 **一键配置/修复**（或通过命令面板运行 `Kiro Context: 一键配置 Context-Care MCP`），插件会自动完成以下 4 项安全操作：
 
 1. **自动同步稳定运行目录**：将插件内置的 MCP 运行时同步至 `~/.kiro/kiro-context-mcp/`（跨扩展升级自动热更新，避免升级后旧版本号目录失效）；
 2. **备份并增量合并配置**：先自动备份原有 `.kiro/settings/mcp.json`（生成 `mcp.json.bak.<时间戳>`），再仅增量合并 `fast` 与 `context` 服务（含 `quick_outline` 等常用工具的 `autoApprove` 白名单与 `AGY_DART_WORKSPACE` 工作区路径），不会覆盖你已有的其他 MCP 配置；

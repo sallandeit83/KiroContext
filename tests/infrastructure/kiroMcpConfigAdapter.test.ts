@@ -162,7 +162,7 @@ describe('KiroMcpConfigAdapter', () => {
     expect(missingRes.message).toContain('未检测到');
   });
 
-  it('uses bundled MCP runtime out-of-the-box without agy-dart installed, syncs to stable managed dir, and writes v0.3.5 routing guidance', async () => {
+  it('uses bundled MCP runtime out-of-the-box without agy-dart installed, syncs to stable managed dir, and writes v0.4.1 routing guidance', async () => {
     const root = await makeTempDir('kiro-mcp-bundled-');
     const kiroHome = join(root, 'kiro-home');
     const ws = join(root, 'workspace');
@@ -175,15 +175,15 @@ describe('KiroMcpConfigAdapter', () => {
     await writeFile(join(bundledDir, 'context', 'server.js'), '// bundled context', 'utf8');
     await writeFile(
       join(bundledDir, 'package.json'),
-      JSON.stringify({ name: 'kiro-context-mcp-runtime', version: '1.21.15', type: 'module' }),
+      JSON.stringify({ name: 'kiro-context-mcp-runtime', version: '1.22.17', type: 'module' }),
       'utf8',
     );
     await writeFile(
       join(bundledDir, 'manifest.json'),
       JSON.stringify({
-        bundleVersion: 'fast-0.3.5+context-1.21.15',
-        fast: { version: '0.3.5', sha256: 'abc' },
-        context: { version: '1.21.15' },
+        bundleVersion: 'fast-0.4.1+context-1.22.17',
+        fast: { version: '0.4.1', sha256: 'abc' },
+        context: { version: '1.22.17' },
       }),
       'utf8',
     );
@@ -198,7 +198,7 @@ describe('KiroMcpConfigAdapter', () => {
     const before = await adapter.detect([ws]);
     expect(before.pluginInstalled).toBe(true);
     expect(before.runtimeSource).toBe('bundled');
-    expect(before.versions).toEqual({ fast: '0.3.5', context: '1.21.15' });
+    expect(before.versions).toEqual({ fast: '0.4.1', context: '1.22.17' });
     expect(before.pluginPath).toBe(managedDir);
 
     const res = await adapter.configureWorkspace(ws);
@@ -214,6 +214,7 @@ describe('KiroMcpConfigAdapter', () => {
     expect(steering).toContain('skeleton');
     expect(steering).toContain('symbol');
     expect(steering).toContain('failFast');
+    expect(steering).toContain('单文件编辑（含单文件多处编辑，且无需 inline `verify`）');
 
     // Custom server key pointing to bundled context/server.js should still be detected
     await writeFile(

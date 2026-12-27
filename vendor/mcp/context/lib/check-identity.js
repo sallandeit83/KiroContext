@@ -1,4 +1,7 @@
-import { truncateUtf8Safe } from "./stable-json.js";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { sha256Hex, truncateUtf8Safe } from "./stable-json.js";
 
 const CHECK_DURATION_SUFFIX_RE = /\s+\(\d+(?:\.\d+)?\s*(?:ms|s)\)$/i;
 
@@ -63,6 +66,11 @@ const VERIFY_SCRIPT_INTERPRETER_RE =
 const VERIFY_SCRIPT_PATH_RE =
   /(?:^|[\\/])scripts[\\/][a-z0-9_.-]*(?:check|verify|lint|test|validate|build|audit|doctor)[a-z0-9_.-]*$/i;
 
+const JS_TEST_TOOLS = new Set(["vitest", "jest", "mocha", "ava", "playwright", "cypress", "node-test"]);
+const TEST_SUITES = new Set([...JS_TEST_TOOLS, "pkg-test", "pytest", "rspec", "phpunit", "ctest",
+  "cargo-test", "go-test", "deno-test", "dotnet-test"]);
+const DART_TOOLS = new Set(["dart", "flutter"]);
+
 const GENERIC_CHECK_NAMES = new Set([
   "test",
   "tests",
@@ -88,7 +96,8 @@ const GENERIC_CHECK_NAMES = new Set([
   "run_checks"
 ]);
 
-const GENERIC_TEST_STEMS = new Set(["index", "main", "app", "test", "tests", "spec", "specs", "unit", "all"]);
+// Paths controlling discovery are part of the suite, even without a file target.
+const DISCOVERY_FLAGS = new Set(["--config", "--root", "--dir", "--cwd", "--prefix", "-c"]);
 
 const DEFAULT_FILTER_VALUE_FLAGS = new Set([
   "-t",
@@ -155,6 +164,36 @@ const DEFAULT_IGNORED_VALUE_FLAGS = new Set([
   "--environment",
   "--output",
   "-o"
+]);
+
+const GENERIC_CLI_BOOL_FLAGS = new Set([
+  "--all",
+  "--bail",
+  "--check",
+  "--ci",
+  "--color",
+  "--coverage",
+  "--debug",
+  "--dry-run",
+  "--fail-fast",
+  "--fix",
+  "--force",
+  "--full",
+  "--help",
+  "--json",
+  "--list",
+  "--no-color",
+  "--quiet",
+  "--recursive",
+  "--run",
+  "--short",
+  "--silent",
+  "--strict",
+  "--summary",
+  "--verbose",
+  "--version",
+  "--watch",
+  "--yes"
 ]);
 
 function isSinglePipe(s, i) {
@@ -330,6 +369,11 @@ export function splitOutsideQuotesWithOps(str, isSepFn) {
 }
 
 export function splitOutsideQuotes(str, isSepFn) {
+  // A stage without a pipe needs no quote-aware pipeline scan.
+  if (isSepFn === isSinglePipe && !str.includes("|")) {
+    const part = str.trim();
+    return part ? [part] : [];
+  }
   return splitOutsideQuotesWithOps(str, isSepFn).parts;
 }
 
@@ -659,6 +703,7 @@ export function isZeroMatchFilterCommand(commandText) {
 function matchesVerifyScriptStage(boundedStage) {
   const tokens = splitShellArgsSimple(boundedStage);
   if (tokens.length === 0) return false;
+  if (DART_TOOLS.has(tokens[0].replace(/\.(?:exe|bat|cmd)$/i, "").toLowerCase())) return tokens.includes("test");
   let idx = 0;
   if (VERIFY_SCRIPT_INTERPRETER_RE.test(tokens[0])) {
     idx = 1;
@@ -674,7 +719,8 @@ function matchesVerifyScriptStage(boundedStage) {
     }
   }
   if (idx >= tokens.length) return false;
-  return VERIFY_SCRIPT_PATH_RE.test(tokens[idx]);
+  return VERIFY_SCRIPT_PATH_RE.test(tokens[idx]) ||
+    (idx > 0 && /(?:^|[\\/])(?:[^\\/]+\.(?:test|spec)|(?:tests?|specs?)[\\/].+)\.[cm]?[jt]sx?$/i.test(tokens[idx]));
 }
 
 export function matchesRealVerifyStage(strippedStage) {
@@ -811,28 +857,15 @@ export function isNonConvergingPassCommand(commandText) {
   return nonSetup.every((c) => isReadOnlyClause(c) || clauseHasFilterStage(c));
 }
 
-function normalizeCheckTargetToken(raw = "") {
-  let t = String(raw || "").trim();
-  if (!t) return "";
-  t = t.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/");
-  t = t.replace(/^\.\/+/, "").replace(/\/+$/, "");
-  if (!t || t === "." || t === "./" || t === "..." || t === "./..." || t === "*" || t === "**") {
-    return "";
-  }
-  return t.toLowerCase();
-}
-
-function stripTestFileStem(pathToken = "") {
-  const norm = normalizeCheckTargetToken(pathToken);
-  if (!norm) return "";
-  const parts = norm.split("/");
-  const base = parts[parts.length - 1] || "";
-  const stripped = base
-    .replace(/\.(?:test|spec|e2e)\.(?:[cm]?[jt]sx?|py|rb|php|go|rs)$/i, "")
-    .replace(/\.(?:[cm]?[jt]sx?|py|rb|php|go|rs)$/i, "")
-    .replace(/^(?:test_|spec_)/i, "")
-    .replace(/(?:_test|_spec|\.test|\.spec)$/i, "");
-  return stripped.trim();
+// Apply filesystem rules to file paths, never to the pattern or node id.
+// The old spelling is only used to authenticate pre-upgrade evidence.
+function normalizeCheckTargetToken(raw, legacy) {
+  const token = String(raw || "").trim();
+  const { base, sub } = legacy ? { base: token, sub: "" } : splitCheckTargetSubSelector(token);
+  const file = base.replace(/^["']+|["']+$/g, "").replace(/\\/g, "/")
+    .replace(/^\.\/+/, "").replace(/\/+$/, "");
+  if (!file || [".", "...", "*", "**"].includes(file)) return "";
+  return (legacy || process.platform === "win32" ? file.toLowerCase() : file) + sub;
 }
 
 function splitCheckTargetSubSelector(token = "") {
@@ -852,7 +885,8 @@ export function extractCheckIdentity(
   kind = "check",
   name = "",
   command = "",
-  { missingDetails = false, batchKeys = null, primaryStage: precomputedStage = "" } = {}
+  { missingDetails = false, batchKeys = null, primaryStage: precomputedStage = "", cwdKey = "",
+    legacySelection = false, legacyScope = legacySelection } = {}
 ) {
   const safeKind = kind || classifyCheckKind(name, command);
   if (missingDetails) {
@@ -912,6 +946,12 @@ export function extractCheckIdentity(
     const head = headRaw.split("/").pop().replace(/\.(?:exe|cmd|bat|ps1|sh)$/i, "").toLowerCase();
     const rest = rawTokens.slice(1);
 
+    const target = value => normalizeCheckTargetToken(value, legacySelection);
+    const jestLike = head === "vitest" || head === "jest";
+    const packageRunner = ["npm", "pnpm", "yarn", "bun"].includes(head);
+    const configRunner = head === "playwright" || head === "pytest";
+    // A custom environment is a module name. Only discovery paths use filesystem casing.
+    const discovery = (flag, value) => "discovery:" + JSON.stringify([flag, flag === "--environment" ? value : target(value) || value]);
     const collectArgs = (
       argsList,
       {
@@ -922,12 +962,22 @@ export function extractCheckIdentity(
         skipSubcommands = new Set(),
         parseFlagsAfterDoubleDash = false,
         positionalAsFilter = false,
-        cargoTestMode = false
+        cargoTestMode = false,
+        consumeUnknownLongFlagValues = false
       } = {}
     ) => {
       const paths = [];
       const selectors = [];
       const filt = [];
+      const filter = (flag, value) => {
+        if (legacySelection) {
+          const v = target(value);
+          if (v) filt.push("filter:" + v);
+        } else {
+          const option = jestLike && flag === "-t" ? "--testnamepattern" : flag;
+          filt.push(JSON.stringify([option, value]));
+        }
+      };
       let afterDoubleDash = false;
       for (let idx = 0; idx < argsList.length; idx++) {
         const tok = argsList[idx];
@@ -947,7 +997,7 @@ export function extractCheckIdentity(
           if (cargoTestMode) {
             if (flagName === "--test" || flagName === "--bin" || flagName === "--example") {
               const val = inlineVal !== null ? inlineVal : idx + 1 < argsList.length ? argsList[++idx] : "";
-              const normVal = normalizeCheckTargetToken(val);
+              const normVal = target(val);
               if (normVal) selectors.push(`cargo-target:${flagName.slice(2)}:${normVal}`);
               continue;
             }
@@ -957,7 +1007,7 @@ export function extractCheckIdentity(
             }
             if (flagName === "-p" || flagName === "--package") {
               const val = inlineVal !== null ? inlineVal : idx + 1 < argsList.length ? argsList[++idx] : "";
-              const normVal = normalizeCheckTargetToken(val);
+              const normVal = target(val);
               if (normVal) selectors.push(`ws:${normVal}`);
               continue;
             }
@@ -966,15 +1016,23 @@ export function extractCheckIdentity(
               continue;
             }
           }
-          if (flagName === "--shard") {
+          const config = configRunner && (flagName === "-c" || flagName === "--config");
+          const environment = flagName === "--environment" && (head === "vitest" || (packageRunner && safeKind === "test"));
+          if ((!legacySelection && (jestLike || packageRunner) && DISCOVERY_FLAGS.has(flagName)) ||
+              (!legacyScope && (config || environment))) {
+            const value = inlineVal ?? argsList[++idx] ?? "";
+            selectors.push(discovery((jestLike || configRunner) && flagName === "-c" ? "--config" : flagName, value));
+            continue;
+          }
+          if (flagName === "--shard" || (!legacySelection && flagName === "--test-shard")) {
             const val = inlineVal !== null ? inlineVal : idx + 1 < argsList.length ? argsList[++idx] : "";
-            const normVal = normalizeCheckTargetToken(val);
+            const normVal = target(val);
             if (normVal) filt.push(`shard:${normVal}`);
             continue;
           }
           if (selectorValueFlags.has(flagName)) {
             const val = inlineVal !== null ? inlineVal : idx + 1 < argsList.length ? argsList[++idx] : "";
-            const normVal = normalizeCheckTargetToken(val);
+            const normVal = target(val);
             if (normVal) {
               const prefix = flagName === "-w" || flagName === "--workspace" ? "ws" : "project";
               selectors.push(`${prefix}:${normVal}`);
@@ -983,8 +1041,7 @@ export function extractCheckIdentity(
           }
           if (filterValueFlags.has(flagName)) {
             const val = inlineVal !== null ? inlineVal : idx + 1 < argsList.length ? argsList[++idx] : "";
-            const normVal = normalizeCheckTargetToken(val);
-            if (normVal) filt.push(`filter:${normVal}`);
+            filter(flagName, val);
             continue;
           }
           if (narrowingBoolFlags.has(flagName)) {
@@ -997,15 +1054,25 @@ export function extractCheckIdentity(
             }
             continue;
           }
+          if (
+            consumeUnknownLongFlagValues &&
+            inlineVal === null &&
+            /^--[a-z0-9][a-z0-9_-]*$/i.test(flagName) &&
+            !flagName.startsWith("--no-") &&
+            !GENERIC_CLI_BOOL_FLAGS.has(flagName) &&
+            idx + 1 < argsList.length
+          ) {
+            const nextTok = argsList[idx + 1];
+            if (nextTok && !nextTok.startsWith("-") && !/[\\/.]/.test(nextTok)) {
+              idx += 1;
+            }
+          }
           continue;
         }
-        const normPos = normalizeCheckTargetToken(tok);
-        if (normPos) {
-          if (positionalAsFilter) {
-            filt.push(`filter:${normPos}`);
-          } else {
-            paths.push(normPos);
-          }
+        if (positionalAsFilter) filter("", tok);
+        else {
+          const file = target(tok);
+          if (file) paths.push(file);
         }
       }
       return {
@@ -1015,30 +1082,35 @@ export function extractCheckIdentity(
       };
     };
 
-    if (head === "npm" || head === "pnpm" || head === "yarn" || head === "bun") {
+    if (packageRunner) {
       let idx = 0;
       const wsTargets = [];
       while (idx < rest.length && rest[idx].startsWith("-")) {
         const flag = rest[idx].toLowerCase();
         if (flag === "-w" || flag === "--workspace" || flag === "--filter" || flag === "-f") {
           if (idx + 1 < rest.length) {
-            const normWs = normalizeCheckTargetToken(rest[++idx]);
+            const normWs = target(rest[++idx]);
             if (normWs) wsTargets.push(`ws:${normWs}`);
           }
         } else if (flag.startsWith("--workspace=") || flag.startsWith("--filter=")) {
-          const normWs = normalizeCheckTargetToken(flag.slice(flag.indexOf("=") + 1));
+          const normWs = target(rest[idx].slice(flag.indexOf("=") + 1));
           if (normWs) wsTargets.push(`ws:${normWs}`);
+        } else if (!legacySelection && DISCOVERY_FLAGS.has(flag.split("=", 1)[0])) {
+          const option = flag.split("=", 1)[0];
+          const value = flag.includes("=") ? rest[idx].slice(option.length + 1) : rest[++idx] || "";
+          wsTargets.push(discovery("package:" + option, value));
         } else if (flag === "--prefix" || flag === "--cwd" || flag === "--dir" || flag === "-c") {
           if (idx + 1 < rest.length) idx += 1;
         }
         idx += 1;
       }
-      let sub = (rest[idx] || "").toLowerCase();
+      let sub = rest[idx] || "";
       let afterSub = rest.slice(idx + 1);
-      if (sub === "run" || sub === "run-script") {
-        sub = (afterSub[0] || "").toLowerCase();
+      if (/^run(?:-script)?$/i.test(sub)) {
+        sub = afterSub[0] || "";
         afterSub = afterSub.slice(1);
       }
+      if (legacyScope) sub = sub.toLowerCase();
       const parsed = collectArgs(afterSub, {
         parseFlagsAfterDoubleDash: true,
         narrowingBoolFlags: new Set([...DEFAULT_NARROWING_BOOL_FLAGS, "-o"]),
@@ -1091,11 +1163,21 @@ export function extractCheckIdentity(
         isBroad = pathTargets.length === 0 && scopeSelectors.length === 0 && filters.length === 0;
       } else {
         tool = "node";
-        const parsed = collectArgs(rest);
+        const parsed = collectArgs(rest, { consumeUnknownLongFlagValues: true });
         pathTargets = parsed.pathTargets;
         scopeSelectors = parsed.scopeSelectors;
         filters = parsed.filters;
         isBroad = pathTargets.length === 0 && scopeSelectors.length === 0 && filters.length === 0;
+      }
+    } else if (DART_TOOLS.has(head) && rest.includes("test")) {
+      tool = head;
+      // Dart's default suite is test/, not the whole workspace. Keep unknown
+      // selectors opaque and exact, including case and spaces inside quotes.
+      if (rest[0] === "test" && !rest.some(arg => arg.startsWith("-") || arg.includes("|"))) {
+        pathTargets = rest.length === 1 ? ["test"] :
+          rest.slice(1).map(p => p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""));
+      } else {
+        filters = ["filter:selection-" + sha256Hex(JSON.stringify(rest)).slice(0, 24)];
       }
     } else if (head === "cargo") {
       const sub = (rest[0] || "").toLowerCase();
@@ -1137,13 +1219,12 @@ export function extractCheckIdentity(
       head === "pytest"
     ) {
       tool = head;
-      const isJestLike = head === "vitest" || head === "jest";
       const parsed = collectArgs(rest, {
         skipSubcommands:
           head === "vitest" || head === "playwright" || head === "cypress" ? new Set(["run", "test"]) : new Set(),
         parseFlagsAfterDoubleDash: true,
-        narrowingBoolFlags: isJestLike ? new Set([...DEFAULT_NARROWING_BOOL_FLAGS, "-o"]) : DEFAULT_NARROWING_BOOL_FLAGS,
-        ignoredValueFlags: isJestLike
+        narrowingBoolFlags: jestLike ? new Set([...DEFAULT_NARROWING_BOOL_FLAGS, "-o"]) : DEFAULT_NARROWING_BOOL_FLAGS,
+        ignoredValueFlags: jestLike
           ? new Set(Array.from(DEFAULT_IGNORED_VALUE_FLAGS).filter((f) => f !== "-o"))
           : DEFAULT_IGNORED_VALUE_FLAGS
       });
@@ -1168,7 +1249,7 @@ export function extractCheckIdentity(
       isBroad = pathTargets.length === 0 && scopeSelectors.length === 0 && filters.length === 0;
     } else if (head) {
       tool = head;
-      const parsed = collectArgs(rest);
+      const parsed = collectArgs(rest, { consumeUnknownLongFlagValues: true });
       pathTargets = parsed.pathTargets;
       scopeSelectors = parsed.scopeSelectors;
       filters = parsed.filters;
@@ -1202,7 +1283,16 @@ export function extractCheckIdentity(
   }
 
   const targets = Array.from(new Set([...scopeSelectors, ...pathTargets, ...filters])).sort();
-  const checkKey = `${safeKind}:${tool}:${targets.length > 0 ? targets.join("|") : "*"}`;
+  // Legacy Dart keys treated "test" itself as a target, losing selectors.
+  // Distinguish the new scope even when its only directory is named "test".
+  const scope = DART_TOOLS.has(tool) ? "suite:" : "";
+  // Exact selectors may contain separators, regexes or case-sensitive names.
+  // Keep the v1.22.5 key format for unfiltered suites and ordinary file paths.
+  const exact = !legacySelection && !scope && (filters.length ||
+    scopeSelectors.some(s => s.startsWith("discovery:")) || pathTargets.some(p => /::|[|,]/.test(p)));
+  const selection = exact ? "selection:" + sha256Hex(JSON.stringify([scopeSelectors, pathTargets, filters]))
+    : scope + (targets.length ? targets.join("|") : "*");
+  const checkKey = cwdKey + safeKind + ":" + tool + ":" + selection;
   return {
     kind: safeKind,
     tool,
@@ -1216,7 +1306,7 @@ export function extractCheckIdentity(
   };
 }
 
-function checkTargetCovers(passTarget, failTarget) {
+function checkTargetCovers(passTarget, failTarget, directory) {
   if (!passTarget || !failTarget) return false;
   if (passTarget === failTarget) return true;
   const passHasPrefix = /^(?:filter|shard|narrow|script|ws|project|name|cargo-target):/.test(passTarget);
@@ -1233,16 +1323,10 @@ function checkTargetCovers(passTarget, failTarget) {
   const pBase = passParts.base;
   const fBase = failParts.base;
   if (pBase === fBase) return true;
-  if (fBase.endsWith(`/${pBase}`) || pBase.endsWith(`/${fBase}`)) return true;
-  if (fBase.startsWith(`${pBase}/`)) return true;
-  const passHasSlash = pBase.includes("/");
-  const failHasSlash = fBase.includes("/");
-  if (passHasSlash !== failHasSlash) {
-    const passStem = stripTestFileStem(pBase);
-    const failStem = stripTestFileStem(fBase);
-    if (passStem && failStem && passStem === failStem && !GENERIC_TEST_STEMS.has(passStem)) {
-      return true;
-    }
+  if (!passParts.sub && fBase.startsWith(pBase + "/") && !fBase.split("/").includes("..")) return true;
+  if (directory && path.isAbsolute(pBase) !== path.isAbsolute(fBase)) {
+    const [abs, rel] = path.isAbsolute(pBase) ? [pBase, fBase] : [fBase, pBase];
+    return abs.endsWith("/" + rel) && checkDirectoryKey(abs.slice(0, -rel.length)) === directory;
   }
   return false;
 }
@@ -1250,7 +1334,7 @@ function checkTargetCovers(passTarget, failTarget) {
 function areCheckToolsCompatibleForBroadPass(passId, failId) {
   if (!passId || !failId) return false;
   if (passId.tool === failId.tool) return true;
-  if (passId.kind === "test" && passId.tool === "pkg-test") return true;
+  if (passId.kind === "test" && passId.tool === "pkg-test") return JS_TEST_TOOLS.has(failId.tool);
   if (
     passId.kind === "build" &&
     passId.tool === "pkg-build" &&
@@ -1270,7 +1354,18 @@ export function doesPassResolveFailure(passId, failId) {
   if (!passId || !failId) return false;
   if (failId.isMissingSummary) return false;
   if (passId.kind !== failId.kind) return false;
+  if (checkDirectory(passId) !== checkDirectory(failId)) return false;
   if (passId.checkKey === failId.checkKey) return true;
+  if (DART_TOOLS.has(failId.tool)) {
+    // A suffix or basename can point to a different Dart package.
+    return passId.tool === failId.tool && failId.pathTargets.length > 0 &&
+      failId.pathTargets.every(file => passId.pathTargets.some(p => p && (p === file || file.startsWith(p + "/"))));
+  }
+  // A root run need not run nested packages. Check these boundaries before
+  // accepting a broad suite or a command that selects only some projects.
+  const passSelectors = passId.scopeSelectors || [];
+  const failSelectors = failId.scopeSelectors || [];
+  if (failSelectors.some(s => /^(?:discovery|ws|project):/.test(s) && !passSelectors.includes(s))) return false;
   if (passId.isBroad) {
     return areCheckToolsCompatibleForBroadPass(passId, failId);
   }
@@ -1282,11 +1377,9 @@ export function doesPassResolveFailure(passId, failId) {
   }
   const passFilters = Array.isArray(passId.filters) ? passId.filters : [];
   const failFilters = Array.isArray(failId.filters) ? failId.filters : [];
-  if (passFilters.some((pf) => !failFilters.includes(pf))) {
+  if (passFilters.length && (passFilters.length !== failFilters.length || passFilters.some(pf => !failFilters.includes(pf)))) {
     return false;
   }
-  const passSelectors = Array.isArray(passId.scopeSelectors) ? passId.scopeSelectors : [];
-  const failSelectors = Array.isArray(failId.scopeSelectors) ? failId.scopeSelectors : [];
   if (passSelectors.some((ps) => !failSelectors.includes(ps))) {
     return false;
   }
@@ -1297,7 +1390,7 @@ export function doesPassResolveFailure(passId, failId) {
   const failPaths = Array.isArray(failId.pathTargets) ? failId.pathTargets : [];
   if (passPaths.length > 0) {
     if (failPaths.length === 0) return false;
-    if (!failPaths.every((ft) => passPaths.some((pt) => checkTargetCovers(pt, ft)))) {
+    if (!failPaths.every((ft) => passPaths.some((pt) => checkTargetCovers(pt, ft, checkDirectory(passId))))) {
       return false;
     }
   }
@@ -1307,7 +1400,13 @@ export function doesPassResolveFailure(passId, failId) {
   return true;
 }
 
-export function extractCompoundPassIdentities(kind = "check", name = "", command = "") {
+export function extractCompoundPassIdentities(kind = "check", name = "", command = "", cwdKey = "") {
+  const identities = compoundIdentities(kind, name, command);
+  if (!cwdKey) return identities;
+  return identities.map(id => ({ ...id, checkKey: cwdKey + id.checkKey }));
+}
+
+function compoundIdentities(kind, name, command) {
   const cleanCmd = unwrapQuotedWrapperArg(String(command || "")).trim();
   if (cleanCmd) {
     const { clauses, operators } = getFailFastTrailingClauses(cleanCmd);
@@ -1356,47 +1455,181 @@ export function extractCompoundPassIdentities(kind = "check", name = "", command
   return primary && !primary.isMissingSummary ? [primary] : [];
 }
 
-export function extractBatchCheckIdentities(commands = [], blockResults = []) {
+// Fast resolves commands[i].cwd relative to the batch cwd. Keep only a
+// digest of the normalized location in the key, including on the wire.
+export function checkDirectory(entry) {
+  return entry?.checkKey?.match(/^cwd:(?:[0-9a-f]{32}|unknown):/)?.[0] || "";
+}
+
+function checkPath(raw) {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (/^file:\/\//i.test(text)) {
+    try { return fileURLToPath(text); } catch {}
+  }
+  if (/^~(?:[/\\]|$)/.test(text)) return path.join(os.homedir(), text.slice(2));
+  return text;
+}
+
+export function checkDirectoryKey(raw, base = "") {
+  const child = checkPath(raw);
+  let dir = path.normalize(path.isAbsolute(child) ? child : path.join(base, child));
+  if (dir.length > path.parse(dir).root.length && dir.endsWith(path.sep)) dir = dir.slice(0, -1);
+  if (process.platform === "win32") dir = dir.toLowerCase();
+  return dir === "." ? "" : "cwd:" + sha256Hex(dir).slice(0, 32) + ":";
+}
+
+export function runCheckCommands(raw, baseCwd = "", workspaceCwd = "") {
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    try { raw = text.startsWith("[") ? JSON.parse(text) : [text]; } catch { return []; }
+  }
+  if (!Array.isArray(raw)) return [];
+  const workspace = checkPath(workspaceCwd);
+  const requested = checkPath(baseCwd);
+  const base = path.isAbsolute(requested) ? requested : path.join(workspace, requested);
+  return raw.slice(0, 12).map(c => {
+    const name = String(c?.name || "").trim();
+    const command = String(typeof c === "string" ? c : c?.command || "").trim();
+    const cwdKey = checkDirectoryKey(c?.cwd, base);
+    return { name, command, ...(cwdKey ? { cwdKey } : {}) };
+  }).filter(c => c.name || c.command);
+}
+
+// Fast emits both compact PASS rows and full blocks. Consume an echoed
+// multiline command only when its lines match the request. A command may
+// itself contain a heading, so this must happen before parsing the next row.
+export function parseRunCheckBlocks(normalized, commands) {
+  const lines = normalized.split("\n");
+  const blocks = [];
+  const multiline = commands.flatMap((c, i) => {
+    if (!/[\r\n]/.test(c.command)) return [];
+    return [{ name: c.name || "check-" + (i + 1), cmd: c.command, lines: c.command.split(/\r\n?|\n/) }];
+  }).sort((a, b) => b.lines.length - a.lines.length);
+  let current;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const compact = /^- \[PASS[^\]]*\]\s+(.+)$/.exec(line);
+    if (compact) {
+      let pass;
+      for (const spec of multiline) {
+        const prefix = spec.name + " (`";
+        if (!compact[1].startsWith(prefix) || compact[1].slice(prefix.length) !== spec.lines[0]) continue;
+        const last = spec.lines.length - 1;
+        const suffix = spec.lines[last] + "`):";
+        if (!lines[i + last]?.startsWith(suffix) ||
+            !spec.lines.every((s, j) => !j || j === last || lines[i + j] === s)) continue;
+        i += last;
+        pass = { name: spec.name, cmd: spec.cmd, body: lines[i].slice(suffix.length).trim() };
+        break;
+      }
+      if (!pass) {
+        const parts = /^(.+?)(?:\s+\(`(.+?)`\))?:\s*(.*)$/.exec(compact[1]);
+        if (parts) pass = { name: stripCheckDurationSuffix(parts[1]), cmd: (parts[2] || "").trim(), body: parts[3].trim() };
+      }
+      if (pass) {
+        blocks.push({ ...pass, kind: "pass", exitCode: 0, rawLine: line });
+        current = null;
+        continue;
+      }
+    }
+    const heading = /^## \[(PASS|FAIL|TIMEOUT|ERROR|SKIPPED)([^\]]*)\]\s*(.*)$/i.exec(line);
+    if (!heading) {
+      if (current) current.bodyLines.push(line);
+      continue;
+    }
+    const kind = heading[1].toLowerCase();
+    const exit = /exit\s+(\d+)/i.exec(heading[2]);
+    const name = stripCheckDurationSuffix(heading[3]);
+    let cmd = "";
+    if (/^\$\s+/.test(lines[i + 1]?.trim())) {
+      cmd = lines[++i].trim().replace(/^\$\s+/, "").trim();
+      const echo = multiline.find(c => c.name === name && c.lines[0].trim() === cmd &&
+        c.lines.every((s, j) => !j || lines[i + j] === s));
+      if (echo) {
+        i += echo.lines.length - 1;
+        cmd = echo.cmd;
+      }
+    }
+    current = { kind, name, cmd, exitCode: exit ? Number(exit[1]) : kind === "pass" ? 0 : null, rawLine: line, bodyLines: [] };
+    blocks.push(current);
+  }
+  for (const block of blocks) {
+    if (block.bodyLines) {
+      block.body = block.bodyLines.join("\n").trim();
+      delete block.bodyLines;
+    }
+  }
+  return blocks;
+}
+
+// An all-green header is evidence for omitted PASS details only when
+// it accounts for the exact request. A partial receipt proves its
+// individually attributable results, never an unknown batch member.
+export function completeRunChecksPass(commands, summary) {
+  const header = /^Checks:\s*(\d+)\/(\d+)\s+passed(?:,\s*(\d+)\s+failed)?/i.exec(summary || "");
+  return Boolean(header && commands?.length && Number(header[1]) === commands.length &&
+    Number(header[2]) === commands.length && !Number(header[3]));
+}
+
+// Receipts echo the command, not its directory. Match before assigning
+// credit for a pass. Only complete ordered batches can disambiguate two
+// identical labels and commands in different directories by position.
+export function bindCheckResults(commands, blocks, ordered = false) {
+  if (!Array.isArray(blocks)) return [];
+  if (!commands?.some(c => c?.cwdKey || /[\r\n]/.test(c?.command))) return blocks;
+  return blocks.map((b, index) => {
+    if (b.missingDetails) return b;
+    const cmd = b.command || b.cmd;
+    const named = b.name ? commands.filter((c, i) => (c.name || "check-" + (i + 1)) === b.name) : [];
+    // Once a label identifies a request, a clipped or contradictory echo
+    // must not borrow the command or directory of another labeled request.
+    const candidates = cmd ? (named.length ? named : commands).filter(c => c.command === cmd) : named;
+    const dirs = new Set(candidates.map(c => c.cwdKey || ""));
+    const position = commands[ordered ? index : b.batchIndex];
+    const cwdKey = dirs.size === 1 ? [...dirs][0] :
+      candidates.includes(position) ? position.cwdKey || "" : null;
+    return { ...b, cwdKey };
+  });
+}
+
+export function extractBatchCheckIdentities(commands = [], blockResults = [], {
+  passing = false, legacySelection = false, legacyScope = legacySelection
+} = {}) {
   const byKey = new Map();
   const batchCommands = [];
-  const seenCmdKey = new Set();
-  const addEntry = (rawName, rawCmd) => {
+  const addEntry = (rawName, rawCmd, cwdKey = "") => {
+    if (cwdKey === null) return;
     const name = stripCheckDurationSuffix(rawName);
-    const command = String(rawCmd || "").replace(/\s+/g, " ").trim();
+    const command = String(rawCmd || "").trim();
     if (!name && !command) return;
     const kind = classifyCheckKind(name, command);
-    const id = extractCheckIdentity(kind, name, command);
-    if (!id || id.isMissingSummary) return;
-    if (!byKey.has(id.checkKey)) {
-      byKey.set(id.checkKey, id);
+    // A command listed in a successful batch may itself mask a failure
+    // (filters, || true). Apply the same proof rule as a standalone check.
+    if (passing) {
+      for (const id of extractCompoundPassIdentities(kind, name, command, cwdKey)) byKey.set(id.checkKey, id);
+      return;
     }
-    if (!seenCmdKey.has(id.checkKey) && batchCommands.length < 12) {
-      seenCmdKey.add(id.checkKey);
+    const id = extractCheckIdentity(kind, name, command, { cwdKey, legacySelection, legacyScope });
+    if (byKey.has(id.checkKey)) return;
+    byKey.set(id.checkKey, id);
+    if (batchCommands.length < 12) {
       batchCommands.push({
         name: truncateUtf8Safe(name, 60),
         command: truncateUtf8Safe(command, 120)
       });
     }
   };
-  let cmdList = commands;
-  if (typeof cmdList === "string") {
-    try {
-      const parsed = JSON.parse(cmdList);
-      cmdList = Array.isArray(parsed) ? parsed : [];
-    } catch {
-      cmdList = [];
-    }
-  }
+  const cmdList = typeof commands === "string" ? runCheckCommands(commands) : commands;
   if (Array.isArray(cmdList)) {
     for (const c of cmdList) {
       if (typeof c === "string") addEntry("", c);
-      else if (c && typeof c === "object") addEntry(c.name || "", c.command || c.cmd || "");
+      else if (c && typeof c === "object") addEntry(c.name || "", c.command || c.cmd || "", c.cwdKey);
     }
   }
   if (Array.isArray(blockResults)) {
     for (const b of blockResults) {
       if (!b || b.missingDetails) continue;
-      addEntry(b.name || "", b.cmd || b.command || "");
+      addEntry(b.name || "", b.cmd || b.command || "", b.cwdKey);
     }
   }
   const batchKeys = Array.from(byKey.keys()).sort();
@@ -1404,38 +1637,168 @@ export function extractBatchCheckIdentities(commands = [], blockResults = []) {
   return { identities, batchKeys, batchCommands };
 }
 
-export function doesBatchPassResolveMissingFailure(passBatchIds = [], failSlot = null, { passTotalCount = 0 } = {}) {
-  if (!failSlot || typeof failSlot !== "object") return false;
-  const passIds = Array.isArray(passBatchIds) ? passBatchIds.filter(Boolean) : [];
-  let failIds =
-    Array.isArray(failSlot._batchIdentities) && failSlot._batchIdentities.length > 0
-      ? failSlot._batchIdentities
-      : [];
-  if (failIds.length === 0 && Array.isArray(failSlot.batchCommands) && failSlot.batchCommands.length > 0) {
-    failIds = extractBatchCheckIdentities(failSlot.batchCommands, []).identities;
+// A diagnostic display is deliberately shorter than its command. Use the
+// stored key when the displayed command no longer reproduces its scope.
+function coversIdentity(passes, key, identity) {
+  if (!identity || (key && identity.checkKey !== key)) {
+    return !!key && passes.some(p => p.checkKey === key);
   }
-  const failTotal = Math.max(0, Number(failSlot.batchTotalCount || 0));
-  const failKeys = Array.isArray(failSlot.batchKeys) ? failSlot.batchKeys.filter(Boolean) : [];
-  const effPassTotal = Math.max(passIds.length, Number(passTotalCount || 0));
+  return passes.some(p => doesPassResolveFailure(p, identity));
+}
 
-  if (failIds.length > 0 && (failTotal === 0 || failIds.length >= failTotal)) {
-    if (passIds.length === 0) return false;
-    return failIds.every((req) => passIds.some((p) => doesPassResolveFailure(p, req)));
+const isSelectionKey = key => /:selection:[a-f0-9]{64}$/.test(key);
+const lossyLegacyKey = key => !isSelectionKey(key) && /:(?:vitest|jest|pkg-[\w-]+):|[:|]filter:/.test(key);
+
+// Keep one opaque file-scope proof for long commands, independent of the
+// lossy display. A filtered pass must still match the exact selection.
+export function checkFileScope(id) {
+  if (!id?.pathTargets?.length) return null;
+  return sha256Hex(JSON.stringify([id.kind, id.tool, checkDirectory(id), id.scopeSelectors, id.pathTargets]));
+}
+
+export function needsSingleEvidence(failure) {
+  const key = failure?.checkKey;
+  if (!key || failure.missingDetails || failure._fileScope || failure._identity || !lossyLegacyKey(key)) return false;
+  const command = typeof failure.command === "string" ? failure.command : "";
+  const size = Buffer.byteLength(command);
+  return size >= 509 && size <= 512 && !command.includes("…" + sha256Hex(key).slice(0, 8) + "…");
+}
+
+// v1.22.6 still folded script names and omitted some configuration selectors.
+// Re-key only a complete command that reproduces a known stored identity.
+function legacyIdentity(key, entry, limit) {
+  const { command, name } = entry;
+  if (!command || Buffer.byteLength(command) >= limit - 3) return null;
+  const kind = entry.kind || classifyCheckKind(name, command);
+  const cwdKey = checkDirectory({ checkKey: key });
+  const current = extractCheckIdentity(kind, name, command, { cwdKey });
+  const isOldDart = DART_TOOLS.has(current.tool) && !key.includes(":suite:") &&
+    key.startsWith(cwdKey + kind + ":" + current.tool + ":");
+  if (isOldDart || current.checkKey === key ||
+      extractCheckIdentity(kind, name, command, { cwdKey, legacyScope: true }).checkKey === key ||
+      (!isSelectionKey(key) && extractCheckIdentity(kind, name, command, { cwdKey, legacySelection: true }).checkKey === key)) {
+    return current;
   }
-  if (failKeys.length > 0 && (failTotal === 0 || failKeys.length >= failTotal)) {
-    if (passIds.length === 0) return false;
-    const passKeySet = new Set(passIds.map((p) => p.checkKey));
-    return failKeys.every((fk) => passKeySet.has(fk));
+  return null;
+}
+
+// v1.22.5 trimmed the 120-byte preview again when saving the checkpoint.
+// Use the same representation for historical lookup and ambiguous batch deduplication.
+export function legacyBatchSignature({ batchKeys, batchCommands, batchTotalCount, missingFailureCount }) {
+  return JSON.stringify([batchKeys, batchCommands.map(c => [c.name, c.command.trim()]), batchTotalCount, missingFailureCount]);
+}
+
+function legacyBatchMembers(key, commands) {
+  return (Array.isArray(commands) ? commands : []).map(c => c && legacyIdentity(key, c, 120)).filter(Boolean);
+}
+
+export function storedFailureKey(failure, identity) {
+  const key = failure.checkKey;
+  if (needsSingleEvidence(failure)) return JSON.stringify([key, failure.command]);
+  if (!key || key === identity?.checkKey) return key;
+  if (failure.missingDetails) {
+    // v1.22.6 marked batches scoped before it distinguished script case and
+    // configurations. Authenticate each complete member before deduplication.
+    if (!failure.batchKeys?.length) return key;
+    const proven = failure._batchIdentities;
+    if (!proven?.length && needsBatchEvidence(failure)) return legacyBatchSignature(failure);
+    const batchKeys = proven?.length ? proven.map(id => id.checkKey) : failure.batchKeys.map(k => {
+      const matches = legacyBatchMembers(k, failure.batchCommands);
+      return matches.length === 1 ? matches[0].checkKey : k;
+    });
+    return extractCheckIdentity(failure.kind, "", "", { missingDetails: true, batchKeys }).checkKey;
   }
-  if (failTotal > 0 && effPassTotal < failTotal) {
-    return false;
+  return legacyIdentity(key, failure, 512)?.checkKey || key;
+}
+
+// v1.22.6 sorted keys separately from command previews. If two directories
+// shared a key suffix, one default command cannot account for both copies.
+export function needsDirectoryEvidence({ batchKeys, batchCommands }) {
+  if (!Array.isArray(batchKeys) || !Array.isArray(batchCommands) || batchKeys.length < 2) return false;
+  const suffixes = batchKeys.map(checkKey => checkKey.slice(checkDirectory({ checkKey }).length));
+  const repeated = new Set(suffixes.filter((key, i) => suffixes.indexOf(key) !== i));
+  if (!repeated.size) return false;
+  const unmatched = [];
+  for (const c of batchCommands) {
+    if (!c?.command) continue;
+    const kind = classifyCheckKind(c.name, c.command);
+    const key = extractCheckIdentity(kind, c.name, c.command).checkKey;
+    const i = suffixes.indexOf(key);
+    if (i >= 0) suffixes.splice(i, 1);
+    else {
+      const prior = extractCheckIdentity(kind, c.name, c.command, { legacyScope: true }).checkKey;
+      if (prior !== key) unmatched.push({ prior, clipped: Buffer.byteLength(c.command) >= 117 });
+    }
   }
-  if (failIds.length > 0) {
-    return failIds.every((req) => passIds.some((p) => doesPassResolveFailure(p, req)));
-  }
-  if (failKeys.length > 0) {
-    const passKeySet = new Set(passIds.map((p) => p.checkKey));
-    return failKeys.every((fk) => passKeySet.has(fk));
-  }
-  return effPassTotal > 0;
+  // A clipped path can only suggest ambiguity. Never use a prefix as proof
+  // of a pass: require the complete batch signature from the original receipt.
+  return suffixes.some(key => repeated.has(key) &&
+    unmatched.some(({ prior, clipped }) => clipped ? key.startsWith(prior) : key === prior));
+}
+
+// Older batches omitted discovery flags from their keys. A 120-byte display
+// can also end before the flag, so even an exact default key is not proof.
+export function needsBatchEvidence(slot) {
+  if (slot && needsDirectoryEvidence(slot)) return true;
+  if (slot?._scopedBatch || !Array.isArray(slot?.batchKeys) || !Array.isArray(slot.batchCommands) ||
+      !slot.batchCommands.some(c => Buffer.byteLength(c?.command || "") >= 117)) return false;
+  return slot.batchKeys.some(key => lossyLegacyKey(key) && !key.includes(":suite:") &&
+    !slot.batchCommands.some(c => c && legacyIdentity(key, c, 120)));
+}
+
+export function hasLegacyChecks(checkpoint, forRetry = false) {
+  return [checkpoint?.lastTest, checkpoint?.lastBuild].some(slot =>
+    Array.isArray(slot?.unresolvedFailures) && slot.unresolvedFailures.some(item =>
+      item?.missingDetails ? forRetry && needsBatchEvidence(item) : needsSingleEvidence(item)));
+}
+
+export function doesBatchPassResolveMissingFailure(passBatchIds = [], failSlot = null) {
+  if (!failSlot || !Array.isArray(passBatchIds)) return false;
+  if (!failSlot._batchIdentities?.length && needsBatchEvidence(failSlot)) return false;
+  const passes = passBatchIds.filter(Boolean);
+  const ids = failSlot._batchIdentities?.length ? failSlot._batchIdentities :
+    extractBatchCheckIdentities(failSlot.batchCommands).identities;
+  const byKey = new Map(ids.map(id => [id.checkKey, id]));
+  const keys = failSlot._batchIdentities?.length || !failSlot.batchKeys?.length ?
+    [...byKey.keys()] : failSlot.batchKeys;
+  // A count or a subset of an unknown batch cannot prove that every
+  // potentially failing target was rechecked.
+  return keys.length > 0 && keys.length >= (failSlot.batchTotalCount || 0) &&
+    keys.every(key => {
+      const dir = checkDirectory({ checkKey: key });
+      const display = dir && byKey.get(key.slice(dir.length));
+      const id = display ? { ...display, checkKey: key } : byKey.get(key);
+      if (id || failSlot._batchIdentities?.length) return coversIdentity(passes, key, id);
+      const prior = legacyBatchMembers(key, failSlot.batchCommands);
+      if (prior.length) return prior.length === 1 && coversIdentity(passes, null, prior[0]);
+      return coversIdentity(passes, key, null);
+    });
+}
+
+export function isAdhocProbe(failure, afterSuite = false) {
+  const { name, command, kind, missingDetails } = failure;
+  if (!name || !command || name === command || missingDetails || kind === "build" || command.length >= 140) return false;
+  // A negative test can be a permanent part of a suite. Unknown runners
+  // remain unresolved unless this check was explicitly described as a probe.
+  const explicit = /(?:^|[\s_.-])(?:probe|expected[-_ ]fail(?:ure)?)(?:$|[\s_.-])|预期失败/i.test(name);
+  const validation = afterSuite && /^(?:validate|reject)[-_ ](?:name|arg(?:ument)?s?|input|id)$/i.test(name);
+  return (explicit || validation) && !isRealVerifyCommand(command);
+}
+
+// Both the SQLite ledger and transcript consume this predicate. The caller
+// owns chronology. The identity layer owns the evidence required to resolve.
+export function checkResolution(passes, { batch = false } = {}) {
+  const suites = passes.filter(p => p.kind === "test" && p.isBroad && TEST_SUITES.has(p.tool));
+  let files;
+  return failure => {
+    if (failure.missingDetails) return batch && doesBatchPassResolveMissingFailure(passes, failure);
+    if (failure._fileScope) {
+      files ??= new Set(passes.filter(p => !p.filters?.length).map(checkFileScope).filter(Boolean));
+      if (files.has(failure._fileScope)) return true;
+    }
+    const cwdKey = checkDirectory(failure);
+    if (suites.some(p => checkDirectory(p) === cwdKey) && isAdhocProbe(failure, true)) return true;
+    const identity = failure._identity || extractCheckIdentity(failure.kind, failure.name, failure.command, { cwdKey });
+    return coversIdentity(passes, storedFailureKey(failure, identity), identity);
+  };
 }

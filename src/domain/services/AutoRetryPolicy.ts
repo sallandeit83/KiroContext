@@ -77,6 +77,7 @@ export class AutoRetryPolicy {
   private activeInterruption: DetectedInterruption | null = null;
   private handledInterruptionIds = new Set<string>();
   private lastSuccessEventCount = -1;
+  private manuallyDisabled = false;
 
   constructor(config: AutoRetryConfig) {
     this.maxRetries = this.clampMaxRetries(config.maxRetries);
@@ -135,19 +136,27 @@ export class AutoRetryPolicy {
     this.activeInterruption = null;
     this.handledInterruptionIds.clear();
     this.lastSuccessEventCount = -1;
+    this.manuallyDisabled = false;
   }
 
   setEnabled(enabled: boolean, currentEventCount?: number): boolean {
     if (!enabled) {
+      this.manuallyDisabled = true;
       this.enabled = false;
       this.pendingRetry = null;
       return true;
     }
-    if (this.circuitTripped) {
-      return false;
-    }
-    if (this.consecutiveRetries >= this.maxRetries) {
-      return false;
+    this.manuallyDisabled = false;
+    if (
+      this.circuitTripped ||
+      this.consecutiveRetries >= this.maxRetries ||
+      this.totalSessionRetries >= this.sessionHardLimit
+    ) {
+      this.consecutiveRetries = 0;
+      this.totalSessionRetries = 0;
+      this.consecutiveTransportFailures = 0;
+      this.circuitTripped = false;
+      this.tripReason = null;
     }
     if (currentEventCount !== undefined) {
       this.armedEventIndex = Math.max(this.armedEventIndex, Math.max(0, currentEventCount));
@@ -158,6 +167,7 @@ export class AutoRetryPolicy {
   }
 
   reset(currentEventCount?: number): void {
+    this.manuallyDisabled = false;
     this.consecutiveRetries = 0;
     this.totalSessionRetries = 0;
     this.consecutiveTransportFailures = 0;
@@ -194,7 +204,7 @@ export class AutoRetryPolicy {
   observe(state: SessionInterruptionState, nowMs: number): AutoRetryObserveResult {
     this.activeInterruption = state.activeInterruption;
 
-    // A normal completed turn resets the consecutive failure counter
+    // A normal completed turn resets consecutive failure counter and restores auto-paused state
     if (
       state.latestTurnOutcome === 'success' &&
       !state.inTurn &&
@@ -205,6 +215,15 @@ export class AutoRetryPolicy {
         this.consecutiveRetries = 0;
       }
       this.pauseReason = null;
+      if (!this.manuallyDisabled && (!this.enabled || this.circuitTripped)) {
+        this.circuitTripped = false;
+        this.tripReason = null;
+        this.consecutiveTransportFailures = 0;
+        if (this.totalSessionRetries >= this.sessionHardLimit) {
+          this.totalSessionRetries = 0;
+        }
+        this.enabled = this.defaultEnabled;
+      }
     }
 
     // Cancel pending retry if agent resumed, user intervened, or awaiting tool approval
@@ -257,7 +276,7 @@ export class AutoRetryPolicy {
       };
     }
 
-    if (!this.enabled || this.circuitTripped) {
+    if (this.manuallyDisabled) {
       return {
         scheduledNow: false,
         circuitJustTripped: false,
@@ -266,6 +285,18 @@ export class AutoRetryPolicy {
         tripReason: null,
         pauseReason: null,
       };
+    }
+
+    // Auto-reset on the next NEW interruption in the same session when previously
+    // auto-paused by retry limit or tripped by an earlier circuit break
+    if (!this.enabled || this.circuitTripped) {
+      this.consecutiveRetries = 0;
+      this.totalSessionRetries = 0;
+      this.consecutiveTransportFailures = 0;
+      this.circuitTripped = false;
+      this.tripReason = null;
+      this.pauseReason = null;
+      this.enabled = true;
     }
 
     // Fatal errors immediately trip circuit without consuming retry quota

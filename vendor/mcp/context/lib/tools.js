@@ -6,11 +6,12 @@ import http from "node:http";
 import https from "node:https";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { compactFailureWithErrorAnchors, isFailureAnchorLine, truncateTailUtf8Safe } from "./failure-anchors.js";
+import { checkCommandPreview, compactFailureWithErrorAnchors, isFailureAnchorLine, truncateTailUtf8Safe } from "./failure-anchors.js";
 import { truncateUtf8Safe as truncateUtf8 } from "./stable-json.js";
 import { getConfigSnapshot } from "./config.js";
 import { executeCode, inferLanguageFromFile, resolveExecTimeoutMs, runProcess, OUTPUT_CAP } from "./executor.js";
-import { LargeOutputArchive, safeArchiveTail, safeLineBreak } from "./large-output-archive.js";
+import { LargeOutputArchive, retainedOutputEdges } from "./large-output-archive.js";
+import { createExecutionSnapshot } from "./execution-snapshot.js";
 import { isWorkspacePathIgnored, loadAntigravityIgnore, matchPathGlob } from "./ignore-rules.js";
 import { DEFAULT_EXEMPT_EXTENSIONS, SNIPPET_MAX_BYTES } from "./store.js";
 import {
@@ -460,6 +461,12 @@ function expandArgPath(raw) {
 
 const MAX_INTENT_LABEL_BYTES = 240;
 
+function searchLabel(text) {
+  return typeof text === "string" && Buffer.byteLength(text) > MAX_INTENT_LABEL_BYTES
+    ? truncateUtf8(text, MAX_INTENT_LABEL_BYTES - 3) + "..."
+    : text;
+}
+
 function resolveIntentText(...candidates) {
   for (const candidate of candidates) {
     if (typeof candidate === "string") {
@@ -518,7 +525,7 @@ async function getJsonCrusher() {
 const OUTPUT_GAP = "\n... [middle output omitted] ...\n";
 const CAPTURE_GAP = "\n... [capture limit: middle bytes not retained] ...\n";
 function archiveGapNotice(archive) {
-  return `${archive.failureReason || "complete archive unavailable"}; captured heads and tails are searchable, intervening bytes cannot be recovered from this archive`;
+  return `${archive.failureReason || "complete archive unavailable"}; only safely retained excerpts are searchable, omitted bytes cannot be recovered from this archive`;
 }
 
 function executionPreview(text, budget) {
@@ -562,7 +569,7 @@ function executionPreview(text, budget) {
 function capturedStream(prefix, tail, budget) {
   if (!tail) return prefix || "";
   const head = truncateUtf8(prefix, budget - Buffer.byteLength(tail));
-  return head.slice(0, safeLineBreak(head)) + CAPTURE_GAP + safeArchiveTail(tail);
+  return retainedOutputEdges(head, tail, CAPTURE_GAP);
 }
 
 function executionArchive(result) {
@@ -584,8 +591,11 @@ function withOutputArchive(fn) {
   return async (args) => {
     const archive = new LargeOutputArchive(MAX_INDEX_FILE_BYTES);
     try {
-      return await fn(args, archive);
+      const result = await fn(args, archive);
+      if (!archive.notSaved) archive.snapshot?.discard();
+      return result;
     } finally {
+      archive.snapshot?.stop();
       archive.close();
     }
   };
@@ -792,7 +802,7 @@ function buildCompactCheckSlot(slot, { minimal = false } = {}) {
     ...(slot.exitCode !== undefined ? { exitCode: slot.exitCode } : {}),
     ...(slot.timedOut ? { timedOut: true } : {}),
     ...(!minimal && typeof slot.command === "string" && slot.command
-      ? { command: truncateUtf8ForWire(slot.command, 64) }
+      ? { command: checkCommandPreview(slot.command, 64, slot.checkKey) }
       : {}),
     ...(count > 0 ? { unresolvedCount: count } : {}),
     ...(!minimal && slot.at ? { at: slot.at } : {})
@@ -831,6 +841,21 @@ function compactSessionCheckpointForBudget(cp, isOverBudget) {
   }
   if (!isOverBudget()) return;
 
+  // Bound the preview only after reconciliation. Keep the full count and a
+  // missing-detail group even when newer failures fill the preview.
+  for (const slot of slots()) {
+    const failures = slot.unresolvedFailures;
+    if (!Array.isArray(failures) || failures.length <= 5) continue;
+    const preview = failures.slice(0, 5);
+    const unknown = failures.find(f => f?.missingDetails);
+    if (unknown && !preview.includes(unknown)) {
+      preview.pop();
+      preview.unshift(unknown);
+    }
+    slot.unresolvedFailures = preview;
+  }
+  if (!isOverBudget()) return;
+
   // Stage 2a: Strip heavy auxiliary batch/previousFailure metadata on slots and unresolvedFailures items
   for (const slot of slots()) {
     delete slot.batchCommands;
@@ -862,7 +887,8 @@ function compactSessionCheckpointForBudget(cp, isOverBudget) {
         if (!Array.isArray(slot.unresolvedFailures)) continue;
         for (const item of slot.unresolvedFailures) {
           if (!item || typeof item !== "object" || typeof item[field] !== "string") continue;
-          const nextVal = truncateUtf8ForWire(item[field], cap);
+          const nextVal = field === "command"
+            ? checkCommandPreview(item.command, cap, item.checkKey) : truncateUtf8ForWire(item[field], cap);
           if (nextVal !== item[field]) {
             item[field] = nextVal;
             changed = true;
@@ -1401,6 +1427,9 @@ export function createTools({
 }) {
   ensureMcpEventLoopMonitor();
   const recoveryOptions = { brainRoots: recoveryBrainRoots || [], includeDefaultRoots: includeDefaultBrainRoots !== false };
+  // Older clients echo just the opaque sourceId and ord. Only remember handles
+  // issued by this server, never a "last session" shared by unrelated calls.
+  const issuedInstructions = new Map();
   const resolveWs = () => {
     if (typeof getWorkspaceState === "function") {
       const st = getWorkspaceState();
@@ -1467,6 +1496,7 @@ export function createTools({
           : argTimeoutMs;
       const effTimeoutMs = resolveExecTimeoutMs(requestedTimeoutMs, cfgTimeoutMs);
 
+      archiveBudget.snapshot = createExecutionSnapshot(store, sessionId, cwd);
       const result = await executeCode({
         language: effectiveLanguage,
         code: effectiveCode,
@@ -1641,10 +1671,11 @@ export function createTools({
         path: expandedFile || null,
         ok: result.ok ? 1 : 0,
         exitCode: result.exitCode,
-        bytes: emittedRawBytes,
+        bytes: resultRawBytes,
         body: returnedText,
-        sandboxBytes: emittedRawBytes,
-        returnedBytes
+        sandboxBytes: archiveIncomplete ? 0 : resultRawBytes,
+        returnedBytes,
+        outputBytes: Buffer.byteLength(JSON.stringify(responseObj))
       });
 
       return responseObj;
@@ -1658,17 +1689,23 @@ export function createTools({
         workspaceConfirmed: ws.confirmed
       });
       const sessionId = getSessionId(cwd);
-      const cmdList = Array.isArray(commands) ? commands : [commands];
+      const cmdList = (Array.isArray(commands) ? commands : [commands]).filter(Boolean);
       const outputs = [];
-      let captureByteDelta = 0;
+      let failures = 0, firstFailure = "";
+      let totalRawBytes = 0;
       let pemRedactions = 0;
       let archiveIncomplete = false;
       const spills = new Map();
       const effTimeoutMs = resolveExecTimeoutMs(undefined, getConfigSnapshot().values.execTimeoutMs);
 
+      archiveBudget.snapshot = createExecutionSnapshot(store, sessionId, cwd);
       for (const cmd of cmdList) {
-        if (!cmd) continue;
         const res = await executeCode({ language: "shell", code: cmd, cwd, timeoutMs: effTimeoutMs, archiveBudget });
+        archiveBudget.snapshot?.endCommand();
+        if (!res.ok) {
+          failures++;
+          firstFailure ||= `command ${outputs.length + 1} (exit: ${res.exitCode})`;
+        }
         pemRedactions += res.pemRedactions || 0;
         const { stdout, stderr, incomplete } = executionArchive(res);
         const spill = spilledOutput(res, stdout, stderr, "\n[stderr]\n");
@@ -1676,7 +1713,7 @@ export function createTools({
         if (spill) spills.set(outputs.length, { spill, header: redactSecrets(header, { force: true }).text });
         archiveIncomplete ||= incomplete;
         const text = `${header}${stdout}${stderr ? "\n[stderr]\n" + stderr : ""}\n`;
-        if (res.truncated) captureByteDelta += res.rawBytes - Buffer.byteLength(stdout) - Buffer.byteLength(stderr);
+        totalRawBytes += res.rawBytes;
         outputs.push(text);
       }
 
@@ -1687,7 +1724,6 @@ export function createTools({
       redactedBatch.redactedCount += pemRedactions;
       const sections = redactedBatch.text.split(boundary);
       const combined = sections.join("\n");
-      const totalRawBytes = Buffer.byteLength(combined, "utf8") + captureByteDelta;
       const executionReceipt = isAnonymousSession(sessionId) ? randomBytes(16).toString("hex") : null;
       const indexed = indexExecutionArchive(store, {
         sessionId,
@@ -1708,42 +1744,6 @@ export function createTools({
       archiveIncomplete &&= !spills.size || archiveBudget.failed;
       const deduplicated = Boolean(indexed.deduplicated);
 
-      const queryPreview = Boolean(!archiveBudget.notSaved && queries && queries.length > 0);
-      let previewSections = sections;
-      let sectionSeparator = "\n";
-      let previewBudget = EXEC_PREVIEW_BYTES;
-      if (queryPreview) {
-        const searchRes = store.search({
-          queries,
-          sourceId: indexed.sourceId,
-          sessionId,
-          limit: 10
-        });
-        previewSections = searchRes.hits.map((h) => `[ord ${h.ord}] ${h.snippet}`);
-        sectionSeparator = "\n\n---\n\n";
-        previewBudget = MAX_INLINE_PREVIEW_BYTES;
-      }
-      const previewParts = previewSections.map(part => executionPreview(part, previewBudget));
-      const renderBatch = (_, limit) => {
-        if (!queryPreview) return batchPreview(previewParts, limit, sectionSeparator);
-        // A prefix or head/tail sample of a search excerpt can remove the
-        // very match it was selected for. Page further hits via ctx_search.
-        const wholeHits = [];
-        let remaining = limit;
-        for (const part of previewParts) {
-          const bytes = Buffer.byteLength(part) + (wholeHits.length ? sectionSeparator.length : 0);
-          if (bytes > remaining) break;
-          wholeHits.push(part);
-          remaining -= bytes;
-        }
-        return wholeHits.join(sectionSeparator);
-      };
-      let returnedContent = renderBatch("", previewBudget);
-      const batchTruncated = Buffer.byteLength(previewSections.join(sectionSeparator)) > previewBudget;
-
-      const batchSuffix = archiveBudget.notSaved
-        ? "\n\n... [archive not saved: insufficient local storage; only this preview is available]"
-        : `\n\n... [${archiveIncomplete ? archiveGapNotice(archiveBudget) + ". " : ""}truncated to stay <=8.8 KB inline; use ctx_search(queries: [...], sourceId: "${indexed.sourceId}") to query captured output]`;
       const batchResp = {
         ...(executionReceipt ? { executionReceipt } : {}),
         commandsRun: cmdList.length,
@@ -1754,24 +1754,37 @@ export function createTools({
         ...(redactedBatch.redactedCount > 0 ? { redactedSecrets: redactedBatch.redactedCount } : {}),
         content: ""
       };
-      const cappedBatch = capSerializedJsonField(
-        batchResp,
-        "content",
-        returnedContent,
-        batchTruncated || archiveIncomplete || archiveBudget.notSaved ? batchSuffix : "",
-        MAX_MCP_JSON_BYTES, renderBatch
-      );
-      if (cappedBatch.truncatedForJson && !batchTruncated && !archiveIncomplete && !archiveBudget.notSaved) {
-        const reCapped = capSerializedJsonField(
-          batchResp,
-          "content",
-          returnedContent,
-          batchSuffix,
-          MAX_MCP_JSON_BYTES, renderBatch
-        );
-        returnedContent = reCapped.keptBody;
+      let returnedContent;
+      if (!archiveBudget.notSaved && queries?.length) {
+        const { hits, totalMatches } = store.search({ queries, sourceId: indexed.sourceId, sessionId, limit: 10 });
+        const parts = hits.map(h => `[ord ${h.ord}] ${h.snippet}`);
+        // Keep whole hits and count the notice itself against the wire cap. A
+        // limit or JSON escaping can both hide hits on an otherwise short page.
+        for (;;) {
+          const notices = [];
+          if (failures) notices.push(`${failures} failed, first ${firstFailure}`);
+          if (archiveIncomplete) notices.push(archiveGapNotice(archiveBudget));
+          if (parts.length < totalMatches) {
+            notices.push(`Showing ${parts.length} of ${totalMatches} matches. Repeat the same queries with ` +
+              `ctx_search(queries: [...], sourceId: "${indexed.sourceId}", offset: ${parts.length})`);
+          }
+          returnedContent = parts.join("\n\n---\n\n");
+          batchResp.content = [returnedContent, ...notices.map(msg => "[" + msg + "]")].filter(Boolean).join("\n\n");
+          if (!parts.length || (Buffer.byteLength(batchResp.content) <= MAX_INLINE_PREVIEW_BYTES &&
+              measureToolResult(batchResp) <= MAX_MCP_JSON_BYTES)) break;
+          parts.pop();
+        }
       } else {
-        returnedContent = cappedBatch.keptBody;
+        const parts = sections.map(part => executionPreview(part, EXEC_PREVIEW_BYTES));
+        const render = (_, limit) => batchPreview(parts, limit, "\n");
+        const preview = render("", EXEC_PREVIEW_BYTES);
+        const suffix = archiveBudget.notSaved
+          ? "\n\n... [archive not saved: insufficient local storage; only this preview is available]"
+          : `\n\n... [${archiveIncomplete ? archiveGapNotice(archiveBudget) + ". " : ""}truncated to stay <=8.8 KB inline; use ctx_search(queries: [...], sourceId: "${indexed.sourceId}") to query captured output]`;
+        const needsNotice = archiveBudget.notSaved || archiveIncomplete || Buffer.byteLength(combined) > EXEC_PREVIEW_BYTES;
+        const cap = notice => capSerializedJsonField(batchResp, "content", preview, notice, MAX_MCP_JSON_BYTES, render);
+        const capped = cap(needsNotice ? suffix : "");
+        returnedContent = (capped.truncatedForJson && !needsNotice ? cap(suffix) : capped).keptBody;
       }
 
       const returnedBytes = Buffer.byteLength(batchResp.content, "utf8");
@@ -1784,11 +1797,12 @@ export function createTools({
         tool: "ctx_batch",
         executionReceipt,
         sourceId: indexed.sourceId,
-        ok: 1,
+        ok: failures ? 0 : 1,
         bytes: totalRawBytes,
         body: returnedContent,
-        sandboxBytes: totalRawBytes,
-        returnedBytes
+        sandboxBytes: archiveIncomplete ? 0 : totalRawBytes,
+        returnedBytes,
+        outputBytes: Buffer.byteLength(JSON.stringify(batchResp))
       });
 
       return batchResp;
@@ -2011,6 +2025,8 @@ export function createTools({
       queries = [],
       sourceId = null,
       ord = null,
+      byteOffset = 0,
+      sessionId: lookupSession = null,
       contextChunks = 0,
       scope = "session",
       limit = 5,
@@ -2022,13 +2038,24 @@ export function createTools({
         requireConfirmedWorkspace: scope === "worktree",
         workspaceConfirmed: ws.confirmed
       });
-      const sessionId = scope === "all" || scope === "worktree" ? null : getSessionId(cwd);
       const historySource = typeof sourceId === "string" && sourceId.trim().startsWith("read-history:");
       const instructionHandle = typeof sourceId === "string" && sourceId.trim().startsWith("user-instructions:");
-      const directId = typeof getDirectConversationId === "function" ? getDirectConversationId() : null;
+      // Instruction windows never read ordinary FTS rows. Their digest and
+      // workspace marker establish the binding even on a host without roots.
+      const instructionWindowOnly = instructionHandle && ord != null && String(ord).trim() !== "";
+      const sessionId = scope === "all" || scope === "worktree" || instructionWindowOnly ? null : getSessionId(cwd);
+      const hostId = getDirectConversationId?.() || null;
+      const binding = instructionHandle ? issuedInstructions.get(sourceId.trim()) : null;
+      const issued = binding?.expires > Date.now() ? binding : null;
+      const requested = instructionHandle ? normalizeSessionId(lookupSession) : null;
+      const conflict = instructionHandle && lookupSession !== null && (!requested || (hostId && requested !== hostId));
+      const directId = conflict ? null : hostId || requested || issued?.id || null;
+      // Only a page issued by this server can supply a missing Desktop root.
+      const boundWorkspace = instructionWindowOnly && !hostId && !ws.confirmed && !argCwd && issued?.id === directId
+        ? issued?.workspace : null;
       let cachedMarker;
       const recoveryMarker = () => {
-        if (scope !== "session" || !directId || !ws.confirmed || path.relative(ws.cwd, cwd)) return null;
+        if (scope !== "session" || !directId || (!ws.confirmed && !instructionWindowOnly) || path.relative(ws.cwd, cwd)) return null;
         if (cachedMarker !== undefined) return cachedMarker;
         try {
           cachedMarker = JSON.parse(store.getTimedMeta("read_history:" + directId, null));
@@ -2049,7 +2076,7 @@ export function createTools({
         const marker = recoveryMarker();
         if (!marker?.hasUserInstructions) return null;
         const { workspaceKey } = await import("./read-history.js");
-        if (marker.ws !== workspaceKey(cwd)) return null;
+        if (marker.ws !== (boundWorkspace ?? workspaceKey(cwd))) return null;
         const { extractSessionRecoveryAnchors } = await import("./handoff.js");
         const { instructionSource } = await import("./instruction-recovery.js");
         const anchors = extractSessionRecoveryAnchors(directId, { ...recoveryOptions, constraintDetail: true });
@@ -2070,6 +2097,9 @@ export function createTools({
       // Chunk-window drill-down mode: ctx_search({ sourceId, ord, contextChunks? })
       const hasOrd =
         ord !== null && ord !== undefined && (typeof ord !== "string" || ord.trim() !== "");
+      if (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || (byteOffset && !hasOrd)) {
+        throw new Error("byteOffset must be a non-negative integer used with sourceId and ord");
+      }
       if (hasOrd) {
         const cleanSourceId = typeof sourceId === "string" ? sourceId.trim() : "";
         if (!cleanSourceId) {
@@ -2108,7 +2138,6 @@ export function createTools({
 
         // Enforce <= 8.8 KB double-encoded MCP JSON-RPC wire cap while prioritizing target `ord` first
         const MAX_WINDOW_WIRE_BYTES = MAX_MCP_JSON_BYTES - 150;
-        const capSuffix = "\n... [capped <=8.8KB]";
         const orderedCandidates = [...win.chunks].sort(
           (a, b) => Math.abs(a.ord - win.ord) - Math.abs(b.ord - win.ord) || a.ord - b.ord
         );
@@ -2116,7 +2145,7 @@ export function createTools({
         const payload = {
           mode: "chunk_window",
           sourceId: win.sourceId,
-          label: win.label,
+          label: searchLabel(win.label),
           kind: win.kind,
           found: true,
           ord: win.ord,
@@ -2130,29 +2159,42 @@ export function createTools({
         };
         const measureWindow = () => measureToolResult(payload);
         for (const chunk of orderedCandidates) {
+          if (byteOffset && chunk.ord !== parsedOrd) break;
           const entry = {
             ord: chunk.ord,
-            title:
-              typeof chunk.title === "string" && Buffer.byteLength(chunk.title, "utf8") > 240
-                ? `${truncateUtf8(chunk.title, 236)}...`
-                : chunk.title,
+            title: searchLabel(chunk.title),
             body: typeof chunk.body === "string" ? chunk.body : ""
           };
+          if (byteOffset) {
+            const bytes = Buffer.from(entry.body);
+            if (byteOffset > bytes.length || (bytes[byteOffset] & 0xc0) === 0x80) {
+              throw new Error("byteOffset must point to a UTF-8 boundary within this chunk");
+            }
+            entry.body = bytes.subarray(byteOffset).toString("utf8");
+            payload.byteOffset = byteOffset;
+          }
           kept.push(entry);
           payload.returned = kept.length;
           if (measureWindow() <= MAX_WINDOW_WIRE_BYTES) {
             continue;
           }
-          // Account for `truncated: true` BEFORE binary-searching remaining wire budget
+          // Never return an unmarked partial neighbor. A short target page
+          // contains only original bytes and continues within the same ord.
           payload.truncated = true;
+          if (chunk.ord !== parsedOrd) {
+            kept.pop();
+            break;
+          }
           const origBody = entry.body;
+          payload.nextByteOffset = byteOffset + Buffer.byteLength(origBody);
+          payload.hint = "Repeat ctx_search with the same sourceId and ord, setting byteOffset to nextByteOffset.";
           let lo = 0;
           let hi = Buffer.byteLength(origBody, "utf8");
           let best = null;
           while (lo <= hi) {
             const mid = (lo + hi) >> 1;
-            const cand = executionPreview(origBody, mid);
-            entry.body = `${cand}${capSuffix}`;
+            const cand = truncateUtf8(origBody, mid);
+            entry.body = cand;
             if (measureWindow() <= MAX_WINDOW_WIRE_BYTES) {
               best = cand;
               lo = mid + 1;
@@ -2161,11 +2203,10 @@ export function createTools({
             }
           }
           if (best === null || (origBody.length > 0 && best.length === 0)) {
-            kept.pop();
-            payload.returned = kept.length;
-            break;
+            throw new Error("Chunk metadata exceeds the response budget");
           }
-          entry.body = `${best}${capSuffix}`;
+          entry.body = best;
+          payload.nextByteOffset = byteOffset + Buffer.byteLength(best);
           break;
         }
         kept.sort((a, b) => a.ord - b.ord);
@@ -2174,7 +2215,7 @@ export function createTools({
           payload.startOrd = kept[0].ord;
           payload.endOrd = kept[kept.length - 1].ord;
           payload.hasPrev = payload.startOrd > 0;
-          payload.hasNext = payload.endOrd < win.chunkCount - 1;
+          payload.hasNext = payload.nextByteOffset !== undefined || payload.endOrd < win.chunkCount - 1;
         }
         return payload;
       }
@@ -2230,9 +2271,7 @@ export function createTools({
           ? Boolean(res.truncatedHits[i])
           : Boolean(hit?.truncated);
         const entry = { ...hit };
-        if (typeof entry.title === "string" && Buffer.byteLength(entry.title, "utf8") > 240) {
-          entry.title = `${truncateUtf8(entry.title, 236)}...`;
-        }
+        entry.title = searchLabel(entry.title);
         const prevAnyTruncated = anyTruncated;
         if (hitTruncated) {
           anyTruncated = true;
@@ -2341,16 +2380,18 @@ export function createTools({
         /^[A-Za-z0-9._-]+$/.test(confirmedConvCandidate)
       ) {
         try {
-          const { extractSessionRecoveryAnchors, recoveryInstructionKind } = await import("./handoff.js");
-          const anchors = extractSessionRecoveryAnchors(confirmedConvCandidate, {
-            ...recoveryOptions, constraintDetail: true
+          const { recoverSession, recoveryInstructionKind } = await import("./session-recovery.js");
+          const anchors = recoverSession(confirmedConvCandidate, {
+            ...recoveryOptions, constraintDetail: true, store, checkpoint, checkpointSessionId: sessionId
           });
-          const rules = anchors.fullUserConstraints;
+          resumePayload.sessionCheckpoint = anchors.checkpoint;
+          const rules = anchors.fullUserConstraints ?? [];
           if (rules.length || anchors.userConstraintsIncomplete) {
             const { instructionPreview } = await import("./instruction-recovery.js");
             const preview = instructionPreview(rules, recoveryInstructionKind);
             if (preview.length) resumePayload.userConstraints = preview;
             if (preview.length < rules.length || anchors.userConstraintsIncomplete) {
+              resumePayload.userConstraintCount = rules.length;
               resumePayload.userConstraintsOmitted = true;
               resumePayload.userConstraintLookup = "Review the remaining user instructions in the original conversation before acting.";
             }
@@ -2359,21 +2400,29 @@ export function createTools({
           if (Array.isArray(anchors?.openTasks) && anchors.openTasks.length > 0) {
             resumePayload.openTasks = [...anchors.openTasks];
           }
+          if (anchors?.openTasksOmitted) resumePayload.openTasksOmitted = true;
           const ws = resolveWs();
           const cwd = resolveCallCwd(argCwd, ws.cwd);
           if (ws.confirmed && !path.relative(ws.cwd, cwd) && getDirectConversationId?.() === confirmedConvCandidate) {
-            const { prepareReadHistory, workspaceKey } = await import("./read-history.js");
-            const available = await prepareReadHistory(store, {
+            const { indexReadHistory, workspaceKey } = await import("./read-history.js");
+            const { available, incomplete } = await indexReadHistory(store, {
               conversationId: confirmedConvCandidate, cwd: path.resolve(cwd), ...recoveryOptions, hasUserInstructions: rules.length > 0
             });
-            if (available) resumePayload.hint = "Use ctx_search with a known term to recover pre-compaction file excerpts or delivered subagent reports from this session.";
+            if (available || incomplete) {
+              resumePayload.hint = [
+                incomplete && "Pre-compaction read history is incomplete. Check the original conversation for missing excerpts.",
+                available && "Use ctx_search with a known term to recover pre-compaction file excerpts or delivered subagent reports from this session."
+              ].filter(Boolean).join(" ");
+            }
             if (rules.length && resumePayload.userConstraintsOmitted) {
               const marker = JSON.parse(store.getTimedMeta("read_history:" + confirmedConvCandidate, null));
               if (marker?.hasUserInstructions && marker.ws === workspaceKey(cwd)) {
                 const { instructionSource } = await import("./instruction-recovery.js");
                 const { sourceId } = instructionSource(confirmedConvCandidate, marker.ws, anchors);
-                resumePayload.userConstraintLookup = { sourceId, ord: 0,
-                  hint: "Use ctx_search with this sourceId and ord. Read successive ordinals before acting." };
+                if (issuedInstructions.size >= 64) issuedInstructions.delete(issuedInstructions.keys().next().value);
+                issuedInstructions.set(sourceId, { id: confirmedConvCandidate, workspace: marker.ws, expires: Date.now() + 600_000 });
+                resumePayload.userConstraintLookup = { sourceId, ord: 0, sessionId: confirmedConvCandidate,
+                  hint: "Pass sessionId, sourceId and ord to ctx_search. Read successive ordinals before acting." };
                 if (anchors.userConstraintsIncomplete) resumePayload.userConstraintLookup.hint += " Evidence is incomplete. Confirm missing instructions with the user.";
               }
             }
@@ -2418,17 +2467,18 @@ export function createTools({
       if (overBudget() && Array.isArray(resumePayload.openTasks)) {
         while (overBudget() && resumePayload.openTasks.length > 1) {
           resumePayload.openTasks.pop();
+          resumePayload.openTasksOmitted = true;
         }
       }
 
       // Stage 3: Priority-ordered checkpoint compaction (preserves modifiedFiles + status/unresolvedCount)
       if (overBudget() && resumePayload.sessionCheckpoint) {
+        resumePayload.wireTruncated = true;
         compactSessionCheckpointForBudget(resumePayload.sessionCheckpoint, overBudget);
         // Legacy checkpoint metadata (including long worktree names) can still
         // exceed the wire budget after file paths and failure details are gone.
         if (overBudget()) {
           resumePayload.sessionCheckpoint = buildCompactCheckpointSummary(resumePayload.sessionCheckpoint, { minimalSlots: true });
-          resumePayload.wireTruncated = true;
         }
       }
       if (overBudget() && "hint" in resumePayload) {
@@ -2438,6 +2488,7 @@ export function createTools({
       // A bounded instruction preview stays intact even for older checkpoint shapes.
       if (overBudget() && Array.isArray(resumePayload.openTasks)) {
         delete resumePayload.openTasks;
+        resumePayload.openTasksOmitted = true;
       }
 
       return resumePayload;
@@ -2453,17 +2504,18 @@ export function createTools({
 
       const s = { ...store.getStats(sessionId), ...await idleWakeupDiagnostics(store, sessionId) };
       const ghost = store.getGhostStats(sessionId);
-      const featureRoi = store.getFeatureRoi(sessionId);
+      const featureRoi = store.getFeatureRoi(sessionId, { ghost });
       const bd = s.breakdown || {};
       const reportLines = [
         "────────────────────────────────────────────────────────────────────────────────",
         ` agy-dart context stats [session: ${sessionId}]`,
         "────────────────────────────────────────────────────────────────────────────────",
         `  Total Operations:      ${s.calls} (exec:${bd.executions || 0}, idx:${bd.indexes || 0}, fast:${bd.fastTools || 0}, cli-filter:${bd.cliFilters || 0}, dedup:${bd.dedups || 0}, blocked:${bd.interceptions || 0})`,
-        `  Raw Data Handled:      ${formatBytes(s.totalRawBytes)}`,
-        `  Data Fed into LLM:     ${formatBytes(s.totalReturnedBytes)}`,
-        `  Tokens Kept Out:       ~${s.tokensKeptOut.toLocaleString()} tokens (${formatBytes(s.keptOutBytes)})`,
-        `  Reduction Rate:        ${s.savingsPercent}% saved`
+        `  Comparable output:     ${formatBytes(s.totalRawBytes)}`,
+        `  Tool replies:          ${formatBytes(s.totalReturnedBytes)} (retrieved ${formatBytes(bd.retrievedBytes)})`,
+        `  Output balance:        ${s.netBytes} B (${s.savingsPercent}% reduction)`,
+        `  Rough equivalent:      ~${s.tokensKeptOut.toLocaleString()} tokens (${s.tokenEstimate})`,
+        `  Excluded:              ${bd.legacyCalls} legacy calls, ${formatBytes(bd.hintBytes)} of guard hints`
       ];
       if (ghost.totalBlocked > 0) {
         reportLines.push(
@@ -2472,8 +2524,8 @@ export function createTools({
       }
       reportLines.push(
         "",
-        `  Without agy-dart       ${renderBar(1.0)}  ${formatBytes(s.totalRawBytes)}`,
-        `  With agy-dart          ${renderBar(s.totalRawBytes > 0 ? s.totalReturnedBytes / s.totalRawBytes : 0)}  ${formatBytes(s.totalReturnedBytes)}`,
+        `  Baseline output        ${renderBar(1.0)}  ${formatBytes(s.totalRawBytes)}`,
+        `  Tool replies           ${renderBar(s.totalRawBytes > 0 ? s.totalReturnedBytes / s.totalRawBytes : 0)}  ${formatBytes(s.totalReturnedBytes)}`,
         "────────────────────────────────────────────────────────────────────────────────"
       );
       const report = reportLines.join("\n");
@@ -2493,8 +2545,9 @@ export function createTools({
       const doc = store.doctor();
       const cfgSnap = getConfigSnapshot();
       let projectFilters = { exists: false, error: null, loadedCount: 0, rejectedCount: 0, rejected: [] };
+      let globalFilters = { exists: false, error: null, loadedCount: 0, rejectedCount: 0, rejected: [] };
       try {
-        const { inspectProjectFilterRules } = await import("../../hooks/filter-rules.mjs");
+        const { inspectProjectFilterRules, inspectGlobalFilterRules } = await import("../../hooks/filter-rules.mjs");
         const diag = inspectProjectFilterRules(cwd);
         projectFilters = {
           path: diag.path,
@@ -2504,6 +2557,23 @@ export function createTools({
           rejectedCount: diag.rejectedCount,
           rejected: diag.rejected
         };
+        if (typeof inspectGlobalFilterRules === "function") {
+          const gDiag = inspectGlobalFilterRules();
+          const normPath = (p) =>
+            p ? (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p)) : "";
+          const sameAsProject = Boolean(
+            diag.path && gDiag.path && normPath(diag.path) === normPath(gDiag.path)
+          );
+          globalFilters = {
+            path: gDiag.path,
+            exists: gDiag.exists,
+            error: gDiag.error,
+            loadedCount: gDiag.loadedCount,
+            rejectedCount: gDiag.rejectedCount,
+            rejected: gDiag.rejected,
+            ...(sameAsProject ? { sameAsProject: true } : {})
+          };
+        }
       } catch {}
       const sessionId = getSessionId(cwd, { optional: true });
       const cutoffInfo = store.getCutoffInfo(sessionId);
@@ -2618,6 +2688,7 @@ export function createTools({
           )
         },
         projectFilters,
+        globalFilters,
         runtimes: {
           node: process.version,
           platform: process.platform,
@@ -2629,22 +2700,48 @@ export function createTools({
       // Hard invariant: keep serialized ctx_doctor JSON (even with MCP envelope) strictly <= 8.8 KB
       const maxDoctorBytes = Math.min(MAX_MCP_JSON_BYTES, 8400);
       if (Buffer.byteLength(JSON.stringify(out, null, 2), "utf8") > maxDoctorBytes) {
-        const trimmedRejected = Array.isArray(out.projectFilters.rejected)
+        const trimmedProj = Array.isArray(out.projectFilters.rejected)
           ? out.projectFilters.rejected.slice()
           : [];
+        const trimmedGlob = Array.isArray(out.globalFilters.rejected)
+          ? out.globalFilters.rejected.slice()
+          : [];
+        let projTruncated = false;
+        let globTruncated = false;
+        const buildTrimmed = () => ({
+          ...out,
+          projectFilters: {
+            ...out.projectFilters,
+            rejected: trimmedProj,
+            ...(projTruncated ? { rejectedTruncated: true } : {})
+          },
+          globalFilters: {
+            ...out.globalFilters,
+            rejected: trimmedGlob,
+            ...(globTruncated ? { rejectedTruncated: true } : {})
+          }
+        });
         while (
-          trimmedRejected.length > 0 &&
-          Buffer.byteLength(
-            JSON.stringify({ ...out, projectFilters: { ...out.projectFilters, rejected: trimmedRejected, rejectedTruncated: true } }, null, 2),
-            "utf8"
-          ) > maxDoctorBytes
+          (trimmedProj.length > 0 || trimmedGlob.length > 0) &&
+          Buffer.byteLength(JSON.stringify(buildTrimmed(), null, 2), "utf8") > maxDoctorBytes
         ) {
-          trimmedRejected.pop();
+          if (trimmedGlob.length >= trimmedProj.length && trimmedGlob.length > 0) {
+            trimmedGlob.pop();
+            globTruncated = true;
+          } else if (trimmedProj.length > 0) {
+            trimmedProj.pop();
+            projTruncated = true;
+          }
         }
         out.projectFilters = {
           ...out.projectFilters,
-          rejected: trimmedRejected,
-          rejectedTruncated: true
+          rejected: trimmedProj,
+          ...(projTruncated ? { rejectedTruncated: true } : {})
+        };
+        out.globalFilters = {
+          ...out.globalFilters,
+          rejected: trimmedGlob,
+          ...(globTruncated ? { rejectedTruncated: true } : {})
         };
       }
       if (Buffer.byteLength(JSON.stringify(out, null, 2), "utf8") > maxDoctorBytes && safetyReport && formatSafetyCompactFn) {

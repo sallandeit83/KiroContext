@@ -427,6 +427,19 @@ const CODE_EXPR_VALUE_RE =
 
 const CODE_CALL_VALUE_RE = /^\s*[A-Za-z_$][\w$.]*\(/;
 
+// An empty log field can precede a new diagnostic. Require independent evidence
+// on the same or next line. Quoted, indented and ambiguous values stay masked.
+function isSeparateDiagnostic(prefix, value, suffix, text, end) {
+  if (suffix || !/:[ \t]*\r?\n$/.test(prefix) || value.length > 96 ||
+      !/^[A-Z]+(?:_[A-Z]+)+$/.test(value) ||
+      /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIALS?)(?:_|$)/.test(value) ||
+      !/(?:^|_)(?:FAIL|FAILED|FAILURE|ERROR|FATAL|EXCEPTION|PANIC)(?:_|$)/.test(value)) return false;
+  const rest = text.slice(end, end + 360);
+  return /^[ \t]+(?:in|at)[ \t]+\S{1,280}:\d+(?::\d+)?(?=\s|$)/.test(rest) ||
+    (/(?:^|_)(?:BUILD|VALIDATION|TEST|CHECK|ASSERT|COMPILE|LINT)(?:_|$)/.test(value) &&
+      /^\r?\nEND_(?:RESULT|LOG|REPORT)(?=\r?\n|$)/.test(rest));
+}
+
 const PEM_BEGIN_RE = /-----BEGIN ((?:[A-Z0-9 ]{1,32} )?PRIVATE KEY(?: BLOCK)?)-----/g;
 const PEM_ARMOR_HEADER_RE = /^[ \t]*(?:Proc-Type|DEK-Info|Version|Comment|MessageID|Hash|Charset):[ \t]*[^\r\n]*$/i;
 const PEM_BASE64_LINE_RE = /^[ \t]*[A-Za-z0-9+/=_-]+[ \t]*$/;
@@ -456,18 +469,18 @@ function redactPrivateKeyBlocks(text) {
     const label = match[1];
     const exactEndMarker = `-----END ${label}-----`;
 
-    // 1. Complete PEM block of arbitrary length (>16 KB supported in linear time)
-    const exactEndIdx = text.indexOf(exactEndMarker, afterBegin);
-    if (exactEndIdx !== -1) {
-      const nextBeginIdx = text.indexOf("-----BEGIN ", afterBegin);
-      if (nextBeginIdx === -1 || nextBeginIdx > exactEndIdx) {
-        const blockEnd = exactEndIdx + exactEndMarker.length;
-        out += text.slice(cursor, beginStart) + "[REDACTED:PRIVATE_KEY]";
-        cursor = blockEnd;
-        count += 1;
-        PEM_BEGIN_RE.lastIndex = blockEnd;
-        continue;
-      }
+    // 1. Only an END starting before the next BEGIN can close this block.
+    // Bound the search so repeated bare headers do not rescan the entire suffix.
+    const nextBegin = text.indexOf("-----BEGIN ", afterBegin);
+    const limit = nextBegin < 0 ? text.length : nextBegin + exactEndMarker.length - 1;
+    const endOffset = text.slice(afterBegin, limit).indexOf(exactEndMarker);
+    if (endOffset >= 0) {
+      out += text.slice(cursor, beginStart) + "[REDACTED:PRIVATE_KEY]";
+      cursor = afterBegin + endOffset + exactEndMarker.length;
+      count += 1;
+      // Malformed adjacent blocks can share delimiter hyphens.
+      PEM_BEGIN_RE.lastIndex = nextBegin < 0 ? cursor : Math.min(cursor, nextBegin);
+      continue;
     }
 
     // 2. Truncated PEM block inside a JSON-escaped single-line string (`\\n` / `\\r\\n`)
@@ -657,8 +670,9 @@ const SECRET_PATTERNS = [
   },
   {
     kind: "ENV_SECRET",
-    re: /((?:^|[\s,{(])["']?(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?key|auth[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|api[_-]?secret|signing[_-]?secret|jwt[_-]?secret|webhook[_-]?secret|session[_-]?secret|cookie[_-]?secret|app[_-]?secret|token[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|secret[_-]?token|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd))["']?\s*[:=]\s*["']?)([^\s"'`,;}\r\n]{12,})(["']?)/gim,
-    replace: (_m, prefix, val, suffix) => {
+    re: /((?:^|[\s,{(])["']?(?:[A-Za-z][A-Za-z0-9_-]{0,40}[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?key|auth[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|api[_-]?secret|signing[_-]?secret|jwt[_-]?secret|webhook[_-]?secret|session[_-]?secret|cookie[_-]?secret|app[_-]?secret|token[_-]?secret|encryption[_-]?key|master[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|bearer[_-]?token|api[_-]?token|secret[_-]?token|(?:db|database|redis|mysql|postgres(?:ql)?|mongo(?:db)?|smtp|admin|root|auth|app|master)[_-]?pass(?:word|wd)?)["']?\s*[:=]\s*["']?)([^\s"'`,;}\r\n]{12,})(["']?)/gim,
+    replace: (_m, prefix, val, suffix, offset, text) => {
+      if (isSeparateDiagnostic(prefix, val, suffix, text, offset + _m.length)) return _m;
       let cleanVal = val;
       let cleanSuffix = suffix;
       let openParens = 0;

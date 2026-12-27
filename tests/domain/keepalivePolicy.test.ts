@@ -87,4 +87,29 @@ describe('KeepalivePolicy', () => {
     // New LLM step -> can alert again
     expect(policy.evaluateExpiryAlert({ remainingTtlSec: 30, lastLlmAtMs: 2000 })).toBe(true);
   });
+
+  it('auto-resets count and tripped circuit when user explicitly re-enables auto-keepalive', () => {
+    const policy = new KeepalivePolicy({ maxCount: 1, leadSec: 40 });
+    policy.setEnabled(true);
+    policy.recordSuccess(1000);
+    expect(policy.getState().enabled).toBe(false);
+    expect(policy.getState().triggeredCount).toBe(1);
+
+    // Re-enabling manually resets count and turns back ON
+    policy.setEnabled(true);
+    expect(policy.getState().enabled).toBe(true);
+    expect(policy.getState().triggeredCount).toBe(0);
+
+    // After circuit trip, re-enabling manually clears circuit breaker
+    policy.recordSuccess(2000);
+    policy.observePostKeepaliveOutcome('MISS');
+    expect(policy.getState().circuitTripped).toBe(true);
+    policy.setEnabled(true);
+    expect(policy.getState().circuitTripped).toBe(false);
+    expect(policy.getState().enabled).toBe(true);
+
+    // Clamps maxCount to upper bound 5
+    policy.updateConfig({ maxCount: 10 });
+    expect(policy.getState().maxCount).toBe(5);
+  });
 });

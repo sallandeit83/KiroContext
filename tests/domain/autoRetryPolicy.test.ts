@@ -191,4 +191,71 @@ describe('AutoRetryPolicy', () => {
     expect(policy2.getState().circuitTripped).toBe(true);
     expect(policy2.getState().enabled).toBe(false);
   });
+
+  it('auto-resets on the next new interruption in the same session after limit pause or circuit trip, without manual reset', () => {
+    const policy = new AutoRetryPolicy({ maxRetries: 2, delaySec: 5 });
+    policy.onSessionAttached('sess_auto_reset', 0);
+
+    // Exhaust consecutive limit (2) -> e3 pauses auto-retry
+    policy.observe(makeState(makeInterruption({ id: 'e1', eventIndex: 1 }), { eventCount: 2 }), 1000);
+    policy.recordSendSuccess('e1');
+    policy.observe(makeState(makeInterruption({ id: 'e2', eventIndex: 3 }), { eventCount: 4 }), 2000);
+    policy.recordSendSuccess('e2');
+    policy.observe(makeState(makeInterruption({ id: 'e3', eventIndex: 5 }), { eventCount: 6 }), 3000);
+    expect(policy.getState().enabled).toBe(false);
+    expect(policy.getState().pendingRetry).toBeNull();
+
+    // Re-observing the same e3 must NOT auto-reset or re-trigger
+    policy.observe(makeState(makeInterruption({ id: 'e3', eventIndex: 5 }), { eventCount: 6 }), 4000);
+    expect(policy.getState().enabled).toBe(false);
+    expect(policy.getState().pendingRetry).toBeNull();
+
+    // Next NEW retryable interruption e4 in the same session auto-resets and schedules attempt 1/2
+    const res4 = policy.observe(makeState(makeInterruption({ id: 'e4', eventIndex: 8 }), { eventCount: 9 }), 10_000);
+    expect(res4.scheduledNow).toBe(true);
+    expect(policy.getState().enabled).toBe(true);
+    expect(policy.getState().consecutiveRetries).toBe(0);
+    expect(policy.getState().pauseReason).toBeNull();
+    expect(policy.getState().pendingRetry?.interruptionId).toBe('e4');
+    expect(policy.getState().pendingRetry?.attemptNumber).toBe(1);
+
+    // Fatal error trips circuit
+    policy.observe(
+      makeState(
+        makeInterruption({
+          id: 'e-fatal',
+          eventIndex: 10,
+          errorType: 'UsageLimitReachedError',
+          category: 'fatal_quota',
+          retryable: false,
+          label: '额度已达上限',
+        }),
+        { eventCount: 11 },
+      ),
+      20_000,
+    );
+    expect(policy.getState().circuitTripped).toBe(true);
+    expect(policy.getState().enabled).toBe(false);
+
+    // Later in the same session, a NEW retryable interruption auto-resets the tripped circuit
+    const res5 = policy.observe(makeState(makeInterruption({ id: 'e5', eventIndex: 14 }), { eventCount: 15 }), 30_000);
+    expect(res5.scheduledNow).toBe(true);
+    expect(policy.getState().circuitTripped).toBe(false);
+    expect(policy.getState().tripReason).toBeNull();
+    expect(policy.getState().enabled).toBe(true);
+    expect(policy.getState().pendingRetry?.interruptionId).toBe('e5');
+  });
+
+  it('respects manual switch OFF and does NOT auto-reset on subsequent interruptions', () => {
+    const policy = new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 });
+    policy.onSessionAttached('sess_manual_off', 0);
+
+    policy.setEnabled(false);
+    expect(policy.getState().enabled).toBe(false);
+
+    const res = policy.observe(makeState(makeInterruption({ id: 'e1', eventIndex: 2 }), { eventCount: 3 }), 5000);
+    expect(res.scheduledNow).toBe(false);
+    expect(policy.getState().enabled).toBe(false);
+    expect(policy.getState().pendingRetry).toBeNull();
+  });
 });

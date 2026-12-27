@@ -190,22 +190,9 @@ function bindEvents(): void {
     vscodeApi.postMessage({ type: 'updateKeepaliveConfig', maxCount: Number(select.value) });
   });
 
-  document.getElementById('kc-ka-reset')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'resetKeepalive' });
-  });
-
-  document.getElementById('kc-ka-copy')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'copyKeepalivePrompt' });
-  });
-
   document.getElementById('kc-ar-toggle')?.addEventListener('change', (e) => {
     const checkbox = e.currentTarget as HTMLInputElement;
     vscodeApi.postMessage({ type: 'toggleAutoRetry', enabled: checkbox.checked });
-  });
-
-  document.getElementById('kc-ar-delay')?.addEventListener('change', (e) => {
-    const select = e.currentTarget as HTMLSelectElement;
-    vscodeApi.postMessage({ type: 'updateAutoRetryConfig', delaySec: Number(select.value) });
   });
 
   document.getElementById('kc-ar-max')?.addEventListener('change', (e) => {
@@ -215,14 +202,6 @@ function bindEvents(): void {
 
   document.getElementById('kc-ar-cancel')?.addEventListener('click', () => {
     vscodeApi.postMessage({ type: 'cancelAutoRetryPending' });
-  });
-
-  document.getElementById('kc-ar-reset')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'resetAutoRetry' });
-  });
-
-  document.getElementById('kc-ar-now')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'sendContinueNow' });
   });
 
   document.getElementById('kc-warm-path')?.addEventListener('input', (e) => {

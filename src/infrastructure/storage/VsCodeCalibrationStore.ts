@@ -8,7 +8,7 @@ export interface MementoLike {
   update(key: string, value: unknown): PromiseLike<void> | Promise<void>;
 }
 
-const STORAGE_KEY_PREFIX = 'kiroContext.ttlCalibration.v3.';
+const STORAGE_KEY_PREFIX = 'kiroContext.ttlCalibration.v4.';
 
 export class VsCodeCalibrationStore implements CalibrationStorePort {
   constructor(private readonly memento: MementoLike) {}

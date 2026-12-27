@@ -121,7 +121,7 @@ export const RAW_CONTEXT_TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: "ctx_search",
-    description: "Search ranked snippets or expand chunk by sourceId+ord.",
+    description: "Search ranked snippets or expand sourceId+ord. Continue with nextByteOffset as byteOffset.",
     inputSchema: {
       type: "object",
       properties: {
@@ -129,6 +129,8 @@ export const RAW_CONTEXT_TOOL_DEFINITIONS = Object.freeze([
         queries: { type: "array", items: { type: "string" } },
         sourceId: { type: "string" },
         ord: { type: "integer", minimum: 0 },
+        byteOffset: { type: "integer", minimum: 0 },
+        sessionId: { type: "string" },
         contextChunks: { type: "integer", minimum: 0, maximum: 3 },
         scope: { type: "string", enum: ["session", "worktree", "all"] },
         limit: { type: "integer" },
@@ -354,10 +356,10 @@ export const RICH_TOOL_OVERRIDES = Object.freeze({
   },
   ctx_doctor: {
     description: [
-      "Audit local SQLite WAL/FTS5 health, active config overrides, read-guard thresholds, project filter rules, and Node.js runtime status.",
-      "Use when: troubleshooting indexing, config provenance, or .agy-dart/filters.json rules. Prefer ctx_stats for byte/token savings and feature ROI.",
-      "Params: cwd binds workspace-local filters.json validation, memory-bank status, and session cutoffs; omitting cwd falls back to the active workspace root while still running global DB and runtime audits.",
-      "Behavior & output: read-only; masks notification tokens and sensitive overrides before returning <=8.8 KB JSON { doctor, features, readGuard, readDedup, thinkingBurn, config, projectFilters, memoryBank, remoteNotify, safetyMonitor, runtimes }."
+      "Audit local SQLite WAL/FTS5 health, active config overrides, read-guard thresholds, project/global filter rules, and Node.js runtime status.",
+      "Use when: troubleshooting indexing, config provenance, or .agy-dart/filters.json (~/.agy-dart/filters.json) rules. Prefer ctx_stats for byte/token savings and feature ROI.",
+      "Params: cwd binds workspace-local filters.json validation, memory-bank status, and session cutoffs; omitting cwd falls back to the active workspace root while still running global filters, DB, and runtime audits.",
+      "Behavior & output: read-only; masks notification tokens and sensitive overrides before returning <=8.8 KB JSON { doctor, features, readGuard, readDedup, thinkingBurn, config, projectFilters, globalFilters, memoryBank, remoteNotify, safetyMonitor, runtimes }."
     ].join("\n"),
     propertyDescriptions: {
       cwd: "Optional absolute workspace directory for workspace-local diagnostics."
@@ -440,6 +442,8 @@ export const RICH_TOOL_OVERRIDES = Object.freeze({
       "queries[]": "Single search query string.",
       sourceId: "Indexed source identifier (from ctx_index/ctx_execute/ctx_batch/ctx_search).",
       ord: "Zero-based chunk ordinal for contiguous chunk-window expansion.",
+      byteOffset: "UTF-8 byte offset within the target chunk. Use nextByteOffset with the same sourceId and ord to continue a partial body.",
+      sessionId: "Explicit session for indexed sources. For instructions, use the ID from ctx_resume.userConstraintLookup.",
       contextChunks: "Neighbor chunks (0-3, default 0) included before and after ord.",
       scope: "Visibility boundary: 'session' (default), 'worktree', or 'all'.",
       limit: "Maximum ranked hits per page (default 5).",

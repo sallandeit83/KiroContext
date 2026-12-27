@@ -362,11 +362,39 @@ body {
   align-items: center;
   gap: 5px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .kc-switch-disabled {
   opacity: 0.6;
   cursor: not-allowed;
+}
+
+.kc-inline-control-row {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.kc-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.kc-select-compact {
+  width: 76px;
+  box-sizing: border-box;
+  padding: 2px 4px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.kc-count-compact {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 
 .kc-controls-row {

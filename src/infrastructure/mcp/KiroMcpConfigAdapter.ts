@@ -64,7 +64,7 @@ inclusion: always
 ## 2. \`fast\` MCP（批量检索 / 大纲骨架 / 切片读取 / 多点编辑 / 并发检查优先，必传 \`cwd\`）
 - **搜索**：仅 1 个极简搜索可用原生 \`grep_search\` / \`file_search\`；只要需要 **≥2 个独立搜索**（或混合 \`text\`/\`regex\`/\`symbol\`/\`related\`/\`glob\`/\`git\`），**必须合并为单次 \`batch_search\`**（\`symbol\` 定义优先、\`related\` 查 import/测试/共变文件、\`enclosing: true\` 展开外层函数/类；默认已过滤 lockfile/\`*.min.*\`/\`*.map\`；大仓务必带 \`path\` 或 \`glob\` 收缩范围；若窄条件 0 命中，下一步直接放宽模式或改用 \`files_with_matches\`，禁止连续窄条件试错）。
 - **大纲与读文件**：单文件小范围按行读取可用原生 \`read_file\`；探索未知大文件（>800 行）或 **≥3 个文件结构** 时优先用 \`quick_outline\`（\`mode: "skeleton"\` 仅看签名骨架不带实现体，大幅省 token）；需读取指定函数/类实现体或多段切片时用 \`read_slices\` 的 \`symbols\`（如 \`"path::Cls.method"\`）或精确 \`lineRanges\`，禁止整文件倾倒。
-- **编辑文件**：单文件单处小改或需行级 Diff 审阅时用原生 \`str_replace\` / \`fs_write\`；**同一轮需修改 ≥2 个文件，或同文件 ≥2 处且改后需跑短检查（<30s）** 时，优先合并为 1 次 \`apply_edits\`（可附短 \`verify\`）。
+- **编辑文件**：单文件编辑（含单文件多处编辑，且无需 inline \`verify\`）优先使用原生 \`str_replace\` / \`fs_write\`；**同一轮需修改 ≥2 个文件，或修改后需立即附带短 \`verify\`（<45s）** 时，优先合并为 1 次 \`apply_edits\`。
 - **并发检查**：**≥2 个独立短检查**（测试、typecheck、构建，<60s）优先用 \`run_checks\` 并发执行（支持 \`failFast: true\` 遇错即停，默认 \`CI=1\` 防 watch 卡死）。
 
 ## 3. 失败逃生与安全边界

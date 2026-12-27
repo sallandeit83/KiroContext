@@ -2,8 +2,7 @@ import type { SidebarViewModel } from '../../infrastructure/vscode/WebviewProtoc
 import { escapeHtml } from '../utils/formatters';
 
 const LEAD_OPTIONS = [30, 40, 60, 90];
-const MAX_COUNT_OPTIONS = [1, 2, 3, 5, 8, 10];
-const RETRY_DELAY_OPTIONS = [3, 5, 10, 15, 30];
+const MAX_COUNT_OPTIONS = [1, 2, 3, 4, 5];
 const RETRY_MAX_OPTIONS = [1, 2, 3, 5, 8, 10];
 
 export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): string {
@@ -20,14 +19,16 @@ export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): st
   ).join('');
 
   const circuitBanner = ka.circuitTripped
-    ? `<div class="kc-alert">${escapeHtml(ka.tripReason ?? '断路器已熔断，请排查后手动重置')}</div>`
+    ? `<div class="kc-alert">${escapeHtml(ka.tripReason ?? '断路器已熔断，重新开启即可重置')}</div>`
     : '';
 
-  const autoDisabled =
-    !ka.autoSendSupported || ka.circuitTripped || ka.triggeredCount >= ka.maxCount;
+  const autoDisabled = !ka.autoSendSupported;
   const autoTitle = ka.autoSendSupported
-    ? '到期前自动向当前会话发送极简短句以维持缓存热度（不超次数上限）'
-    : '当前未检测到可用的自动发送通道；请使用下方「过期前提醒」或手动点击「复制短句」';
+    ? '到期前自动向当前会话发送极简短句以维持缓存热度（不超次数上限；达到上限或熔断后重新勾选即可重置）'
+    : '当前未检测到可用的自动发送通道；请使用下方「过期前提醒」';
+  const kaCountTitle = ka.autoSendSupported
+    ? `本会话已自动保活 ${ka.triggeredCount} / ${ka.maxCount} 次`
+    : '当前未检测到可用的自动发送通道';
 
   const pricing = vm.kpi?.pricingBasis;
   const costHintHtml =
@@ -46,25 +47,21 @@ export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): st
     : '';
 
   // Auto-retry on abnormal interruption section
-  const arDelayOptionsHtml = RETRY_DELAY_OPTIONS.map(
-    (sec) =>
-      `<option value="${sec}" ${ar.delaySec === sec ? 'selected' : ''}>等待 ${sec}s</option>`,
-  ).join('');
-
   const arMaxOptionsHtml = RETRY_MAX_OPTIONS.map(
     (n) => `<option value="${n}" ${ar.maxRetries === n ? 'selected' : ''}>重试 ${n} 次</option>`,
   ).join('');
 
-  const arToggleDisabled =
-    !ar.autoSendSupported || ar.circuitTripped || ar.consecutiveRetries >= ar.maxRetries;
+  const arToggleDisabled = !ar.autoSendSupported;
   const arTitle = ar.autoSendSupported
-    ? `默认开启：仅监听开启后的新异常中断（网络波动/TLS/代理/限流等），自动排除手动取消、等待审批与额度/鉴权错误；发送 ${ar.promptText} 恢复正常回合后连续计数归零（本会话安全顶 ${ar.sessionHardLimit} 次）。`
+    ? `默认开启：仅监听开启后的新异常中断（网络波动/TLS/代理/限流等），默认等待 ${ar.delaySec}s 自动发送 ${ar.promptText}；达上限或熔断后，同会话下次遇到新异常中断会自动重置。`
     : '当前未检测到可用的自动发送通道，暂无法自动发送继续指令';
 
-  const arCountTitle = `连续失败已重试 ${ar.consecutiveRetries} / ${ar.maxRetries} 次（正常完成一轮后归零）；本会话累计自动重试 ${ar.totalSessionRetries} / ${ar.sessionHardLimit} 次`;
+  const arCountTitle = ar.autoSendSupported
+    ? `连续失败已重试 ${ar.consecutiveRetries} / ${ar.maxRetries} 次（正常完成一轮或下次新中断时自动归零）；本会话累计自动重试 ${ar.totalSessionRetries} / ${ar.sessionHardLimit} 次`
+    : '当前未检测到可用的自动发送通道';
 
   const arAlertBanner = ar.circuitTripped
-    ? `<div class="kc-alert">${escapeHtml(ar.tripReason ?? '异常自动继续已熔断停用，请排查后手动重置')}</div>`
+    ? `<div class="kc-alert">${escapeHtml(ar.tripReason ?? '异常自动继续已熔断停用，下次遇到新中断将自动重置')}</div>`
     : ar.pauseReason
       ? `<div class="kc-retry-pause">${escapeHtml(ar.pauseReason)}</div>`
       : '';
@@ -89,41 +86,36 @@ export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): st
   </div>
   ${circuitBanner}
   ${costHintHtml}
-  <div class="kc-row kc-space-between">
-    <label class="kc-switch-wrap ${!ka.autoSendSupported ? 'kc-switch-disabled' : ''}" title="${escapeHtml(autoTitle)}">
-      <input type="checkbox" id="kc-ka-toggle" ${ka.enabled ? 'checked' : ''} ${autoDisabled ? 'disabled' : ''} />
-      <span>自动保活 <strong>${ka.enabled ? 'ON' : 'OFF'}</strong></span>
-    </label>
-    <span class="kc-muted">${ka.autoSendSupported ? `已保活 ${ka.triggeredCount} / ${ka.maxCount}` : '自动发送暂不可用'}</span>
+  <div class="kc-row kc-space-between kc-inline-control-row">
+    <div class="kc-row-left">
+      <label class="kc-switch-wrap ${!ka.autoSendSupported ? 'kc-switch-disabled' : ''}" title="${escapeHtml(autoTitle)}">
+        <input type="checkbox" id="kc-ka-toggle" ${ka.enabled ? 'checked' : ''} ${autoDisabled ? 'disabled' : ''} />
+        <span>自动保活 <strong>${ka.enabled ? 'ON' : 'OFF'}</strong></span>
+      </label>
+      <select id="kc-ka-max" class="kc-select kc-select-compact" aria-label="最大保活次数" ${!ka.autoSendSupported ? 'disabled' : ''}>${maxOptionsHtml}</select>
+    </div>
+    <span class="kc-muted kc-count-compact kc-has-tooltip" title="${escapeHtml(kaCountTitle)}">${ka.autoSendSupported ? `${ka.triggeredCount}/${ka.maxCount}` : '不可用'}</span>
   </div>
-  <div class="kc-row kc-space-between">
-    <label class="kc-switch-wrap" title="缓存进入提前预警窗口时弹窗提醒，并提供一键复制短句（不会自动发消息）">
-      <input type="checkbox" id="kc-alert-toggle" ${ka.expiryAlertEnabled ? 'checked' : ''} />
-      <span>过期前提醒 <strong>${ka.expiryAlertEnabled ? 'ON' : 'OFF'}</strong></span>
-    </label>
-    <span class="kc-muted">提前 ${ka.leadSec}s 弹窗</span>
+  <div class="kc-row kc-space-between kc-inline-control-row">
+    <div class="kc-row-left">
+      <label class="kc-switch-wrap" title="缓存进入提前预警窗口时弹窗提醒（不会自动发消息）">
+        <input type="checkbox" id="kc-alert-toggle" ${ka.expiryAlertEnabled ? 'checked' : ''} />
+        <span>过期前提醒 <strong>${ka.expiryAlertEnabled ? 'ON' : 'OFF'}</strong></span>
+      </label>
+      <select id="kc-ka-lead" class="kc-select kc-select-compact" aria-label="提前触发秒数">${leadOptionsHtml}</select>
+    </div>
   </div>
-  <div class="kc-row kc-controls-row">
-    <select id="kc-ka-lead" class="kc-select" aria-label="提前触发秒数">${leadOptionsHtml}</select>
-    <select id="kc-ka-max" class="kc-select" aria-label="最大保活次数" ${!ka.autoSendSupported ? 'disabled' : ''}>${maxOptionsHtml}</select>
-    <button id="kc-ka-reset" class="kc-btn kc-btn-ghost" type="button" title="重置本会话计数、提醒状态与断路器">重置 ↺</button>
-    <button id="kc-ka-copy" class="kc-btn kc-btn-ghost" type="button" title="立即复制续温短句到剪贴板">复制短句</button>
+  <div class="kc-row kc-space-between kc-inline-control-row">
+    <div class="kc-row-left">
+      <label class="kc-switch-wrap ${!ar.autoSendSupported ? 'kc-switch-disabled' : ''}" title="${escapeHtml(arTitle)}">
+        <input type="checkbox" id="kc-ar-toggle" ${ar.enabled ? 'checked' : ''} ${arToggleDisabled ? 'disabled' : ''} />
+        <span>异常中断继续 <strong>${ar.enabled ? 'ON' : 'OFF'}</strong></span>
+      </label>
+      <select id="kc-ar-max" class="kc-select kc-select-compact" aria-label="连续最大重试次数" ${!ar.autoSendSupported ? 'disabled' : ''}>${arMaxOptionsHtml}</select>
+    </div>
+    <span class="kc-muted kc-count-compact kc-has-tooltip" title="${escapeHtml(arCountTitle)}">${ar.autoSendSupported ? `${ar.consecutiveRetries}/${ar.maxRetries}` : '不可用'}</span>
   </div>
-  <div class="kc-divider"></div>
   ${arAlertBanner}
   ${arPendingBanner}
-  <div class="kc-row kc-space-between">
-    <label class="kc-switch-wrap ${!ar.autoSendSupported ? 'kc-switch-disabled' : ''}" title="${escapeHtml(arTitle)}">
-      <input type="checkbox" id="kc-ar-toggle" ${ar.enabled ? 'checked' : ''} ${arToggleDisabled ? 'disabled' : ''} />
-      <span>异常中断自动继续 <strong>${ar.enabled ? 'ON' : 'OFF'}</strong></span>
-    </label>
-    <span class="kc-muted kc-has-tooltip" title="${escapeHtml(arCountTitle)}">${ar.autoSendSupported ? `连续已重试 ${ar.consecutiveRetries} / ${ar.maxRetries}` : '自动发送暂不可用'}</span>
-  </div>
-  <div class="kc-row kc-controls-row">
-    <select id="kc-ar-delay" class="kc-select" aria-label="异常后等待秒数" ${!ar.autoSendSupported ? 'disabled' : ''}>${arDelayOptionsHtml}</select>
-    <select id="kc-ar-max" class="kc-select" aria-label="连续最大重试次数" ${!ar.autoSendSupported ? 'disabled' : ''}>${arMaxOptionsHtml}</select>
-    <button id="kc-ar-reset" class="kc-btn kc-btn-ghost" type="button" title="重置连续重试计数与断路器，并恢复默认开启">重置 ↺</button>
-    <button id="kc-ar-now" class="kc-btn kc-btn-ghost" type="button" title="立即向当前会话发送 ${escapeHtml(ar.promptText)}（不消耗连续自动重试次数）" ${!ar.autoSendSupported ? 'disabled' : ''}>立即继续</button>
-  </div>
 </section>`;
 }

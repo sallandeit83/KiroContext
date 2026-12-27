@@ -159,7 +159,7 @@ describe('EmpiricalTtlCalibrator', () => {
     expect(ttl.confidence).toBe('medium');
   });
 
-  it('converges to bracket midpoint when [L, U] lies strictly below or strictly above default TTL', () => {
+  it('converges to bracket midpoint when [L, U] lies strictly below (with >=2 early MISSes) or strictly above default TTL', () => {
     const calibrator = new EmpiricalTtlCalibrator();
 
     const tighter = calibrator.computeWindow({
@@ -169,6 +169,7 @@ describe('EmpiricalTtlCalibrator', () => {
         { gapSec: 220, outcome: 'HIT', observedAtMs: 1000, sessionId: 's1' },
         { gapSec: 240, outcome: 'HIT', observedAtMs: 2000, sessionId: 's1' },
         { gapSec: 280, outcome: 'MISS', observedAtMs: 3000, sessionId: 's1' },
+        { gapSec: 285, outcome: 'MISS', observedAtMs: 4000, sessionId: 's1' },
       ],
       currentSessionId: 's1',
     });
@@ -187,5 +188,37 @@ describe('EmpiricalTtlCalibrator', () => {
     });
     expect(wider.ttlSec).toBe(350);
     expect(wider.source).toBe('history');
+  });
+
+  it('does not pull TTL below default from a single isolated <default boundary MISS (e.g. L=222s, U=294s)', () => {
+    const calibrator = new EmpiricalTtlCalibrator();
+
+    const singleEarlyMiss = calibrator.computeWindow({
+      modelId: 'claude-opus-5.5',
+      defaultTtlSec: 300,
+      observations: [
+        { gapSec: 182.5, outcome: 'HIT', observedAtMs: 1000, sessionId: 's1' },
+        { gapSec: 222.1, outcome: 'HIT', observedAtMs: 2000, sessionId: 's1' },
+        { gapSec: 294.1, outcome: 'MISS', observedAtMs: 3000, sessionId: 's1' },
+      ],
+      currentSessionId: 's1',
+    });
+    expect(singleEarlyMiss.ttlSec).toBe(300);
+    expect(singleEarlyMiss.source).toBe('default');
+
+    // When a second normal >=default MISS also exists, ignore the isolated early MISS and keep 300s
+    const withNormalMiss = calibrator.computeWindow({
+      modelId: 'claude-opus-5.5',
+      defaultTtlSec: 300,
+      observations: [
+        { gapSec: 222.1, outcome: 'HIT', observedAtMs: 2000, sessionId: 's1' },
+        { gapSec: 294.1, outcome: 'MISS', observedAtMs: 3000, sessionId: 's1' },
+        { gapSec: 320.0, outcome: 'MISS', observedAtMs: 4000, sessionId: 's2' },
+      ],
+      currentSessionId: 's2',
+    });
+    expect(withNormalMiss.ttlSec).toBe(300);
+    expect(withNormalMiss.upperBoundSec).toBe(320);
+    expect(withNormalMiss.source).toBe('history');
   });
 });

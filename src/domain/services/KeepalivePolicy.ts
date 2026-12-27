@@ -49,7 +49,7 @@ export class KeepalivePolicy {
   }
 
   private clampMaxCount(n: number): number {
-    return Math.min(10, Math.max(1, Math.round(Number.isFinite(n) ? n : 3)));
+    return Math.min(5, Math.max(1, Math.round(Number.isFinite(n) ? n : 3)));
   }
 
   private clampLeadSec(n: number): number {
@@ -70,7 +70,7 @@ export class KeepalivePolicy {
 
   setEnabled(enabled: boolean): void {
     if (enabled && (this.circuitTripped || this.triggeredCount >= this.maxCount)) {
-      return;
+      this.reset();
     }
     this.enabled = enabled;
   }

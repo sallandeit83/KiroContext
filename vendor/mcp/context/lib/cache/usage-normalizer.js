@@ -233,7 +233,7 @@ export function extractStepTokenUsage(step, options = {}) {
     "";
   const isExplicitNonOpenAiModel = Boolean(
     rawStepModel &&
-      /\b(?:claude|anthropic|sonnet|opus|haiku|fable|gemini|neon|carbon|argon|hydrogen|helix)\b|claude[-_/\s]|gemini[-_/\s]/i.test(
+      /(?:^|[-_/\s.(])(?:claude|anthropic|sonnet|opus|haiku|fable|gemini|neon|carbon|argon|hydrogen|helium|helix)(?:$|[-_/\s.\d[()])|claude[-_/\s]|gemini[-_/\s]/i.test(
         rawStepModel
       )
   );
@@ -665,7 +665,7 @@ export function parseTimeMs(iso) {
   return Number.isFinite(ms) ? ms : null;
 }
 
-const PRIMARY_AGENT_NAMES_LOCAL = new Set(["", "primary", "main", "antigravity", "default"]);
+const PRIMARY_AGENT_NAMES = new Set(["", "primary", "main", "antigravity", "default"]);
 
 export function parseExplicitStepIndex(step) {
   if (!step || typeof step !== "object") return null;
@@ -682,7 +682,7 @@ export function parseExplicitStepIndex(step) {
   return null;
 }
 
-function getStepDedupAgentScope(step) {
+function getStepAgentScope(step) {
   if (!step || typeof step !== "object") return "main";
   const subId =
     typeof step.subagent_id === "string" && step.subagent_id.trim()
@@ -691,12 +691,15 @@ function getStepDedupAgentScope(step) {
         ? step.subagentId.trim().toLowerCase()
         : "";
   if (subId) return `sub:id:${subId}`;
+  // Only a planner row can identify the primary by this role. Explicit child
+  // IDs and flags still win, and this does not promote user or tool messages.
+  const planner = step.type === "PLANNER_RESPONSE";
   const agentName = typeof step.agent_name === "string" ? step.agent_name.trim().toLowerCase() : "";
-  if (agentName && !PRIMARY_AGENT_NAMES_LOCAL.has(agentName)) {
+  if (!PRIMARY_AGENT_NAMES.has(agentName) && !(planner && agentName === "orchestrator")) {
     return `sub:name:${agentName}`;
   }
   const agent = typeof step.agent === "string" ? step.agent.trim().toLowerCase() : "";
-  if (agent && !PRIMARY_AGENT_NAMES_LOCAL.has(agent)) {
+  if (!PRIMARY_AGENT_NAMES.has(agent) && !(planner && agent === "orchestrator")) {
     return `sub:agent:${agent}`;
   }
   const source = typeof step.source === "string" ? step.source.trim().toUpperCase() : "";
@@ -715,6 +718,33 @@ function getStepDedupAgentScope(step) {
     return null;
   }
   return "main";
+}
+
+export function isSubagentStep(step) {
+  return getStepAgentScope(step) !== "main";
+}
+
+// A transcript may mix several agents. Use the row's own markers, never the
+// current process environment, the model name, or a mention in message text.
+function hasSwarmWorkerMarker(bag) {
+  if (!bag) return false;
+  if (bag.isSwarmWorker === true || bag.is_swarm_worker === true || bag.swarmWorker === true ||
+      bag.swarm?.isWorker === true || bag.swarm?.is_worker === true) return true;
+  return [bag.swarm?.role, bag.swarmRole, bag.swarm_role, bag.role, bag.agentName]
+    .some(role => typeof role === "string" && /^(?:swarm[-_ ]?)?worker$/i.test(role.trim()));
+}
+
+// A Swarm role separates usage and step numbers in mixed transcripts.
+// It does not establish ownership of a conversation's files or user messages.
+function getUsageScope(step) {
+  const scope = getStepAgentScope(step);
+  if (scope === "main" && (hasSwarmWorkerMarker(step) || hasSwarmWorkerMarker(step?.common) ||
+      hasSwarmWorkerMarker(step?.metadata))) return null;
+  return scope;
+}
+
+export function isContextWorker(step) {
+  return getUsageScope(step) !== "main";
 }
 
 const PLANNER_USAGE_KEYS = Object.freeze([
@@ -756,7 +786,7 @@ export function deduplicateTranscriptSteps(steps) {
       out.push(step);
       continue;
     }
-    const agentScope = getStepDedupAgentScope(step);
+    const agentScope = getUsageScope(step);
     if (agentScope === null) {
       out.push(step);
       continue;
