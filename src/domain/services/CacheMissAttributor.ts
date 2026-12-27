@@ -22,34 +22,6 @@ export interface AttributeMissesResult {
   readonly summary: CacheMissAttributionSummary;
 }
 
-export function createEmptyMissAttribution(): CacheMissAttributionSummary {
-  return {
-    totalMisses: 0,
-    byCause: {
-      ttl_idle_expiry: 0,
-      compaction_or_truncation: 0,
-      model_switch: 0,
-      effort_change: 0,
-      system_injection: 0,
-      multimodal_media: 0,
-      prefix_drift: 0,
-    },
-    driftBreakdown: {
-      fullCold: 0,
-      partialHit: 0,
-      unreported: 0,
-    },
-    shortGapCold: {
-      count: 0,
-      under60sCount: 0,
-      minGapSec: null,
-      maxGapSec: null,
-      shortGapHotCount: 0,
-      attribution: 'none',
-    },
-  };
-}
-
 export class CacheMissAttributor {
   attribute(
     turns: readonly TurnMetric[],
@@ -82,16 +54,15 @@ export class CacheMissAttributor {
       const signals = turn.signals;
       const sameModel = !signals?.modelSwitched;
 
-      if (turn.verdict === 'HIT') {
-        if (sameModel && turn.stepGapSec !== null && turn.stepGapSec < SHORT_GAP_MIN_SEC) {
+      if (turn.verdict !== 'MISS') {
+        if (
+          turn.verdict === 'HIT' &&
+          sameModel &&
+          turn.stepGapSec !== null &&
+          turn.stepGapSec < SHORT_GAP_MIN_SEC
+        ) {
           shortGapHotCount += 1;
         }
-        return turn.missCause !== undefined || turn.driftState !== undefined
-          ? { ...turn, missCause: undefined, driftState: undefined }
-          : turn;
-      }
-
-      if (turn.verdict !== 'MISS') {
         return turn.missCause !== undefined || turn.driftState !== undefined
           ? { ...turn, missCause: undefined, driftState: undefined }
           : turn;

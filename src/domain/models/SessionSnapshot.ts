@@ -128,7 +128,6 @@ export type ParsedSessionEvent =
       readonly message: string;
       readonly errorType: string;
       readonly retryErrorType?: string;
-      readonly errorSource?: string;
     }
   | {
       readonly type: 'pending_interaction';

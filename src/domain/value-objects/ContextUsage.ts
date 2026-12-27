@@ -16,7 +16,4 @@ export class ContextUsage {
     return Math.round((this.percentage / 100) * contextWindowTokens);
   }
 
-  equals(other: ContextUsage): boolean {
-    return this.percentage === other.percentage;
-  }
 }

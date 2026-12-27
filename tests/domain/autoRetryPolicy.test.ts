@@ -120,8 +120,8 @@ describe('AutoRetryPolicy', () => {
     expect(policy.getState().enabled).toBe(false);
     expect(policy.getState().pauseReason).toContain('2');
 
-    // Reset restores enabled ON and advances watermark
-    policy.reset(6);
+    // Re-checking the switch restores enabled ON and advances watermark
+    policy.setEnabled(true, 6);
     expect(policy.getState().enabled).toBe(true);
     expect(policy.getState().consecutiveRetries).toBe(0);
     expect(policy.getState().circuitTripped).toBe(false);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ParsedSessionEvent } from '../../src/domain/models/SessionSnapshot';
-import { ToolSavingsAggregator } from '../../src/infrastructure/mcp/ToolSavingsAggregator';
+import { ToolSavingsAggregator } from '../../src/domain/services/ToolSavingsAggregator';
 import { MessagesJsonlParser } from '../../src/infrastructure/kiro/MessagesJsonlParser';
 
 describe('ToolSavingsAggregator', () => {

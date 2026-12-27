@@ -27,4 +27,17 @@ describe('Clean Architecture boundary', () => {
       expect(content, `${file} must not import external runtime modules`).not.toMatch(forbidden);
     }
   });
+
+  it.each([
+    ['domain', /from\s+['"][./]*\/(application|infrastructure|webview)\/[^'"]*['"]/],
+    ['infrastructure', /from\s+['"][./]*\/webview\/[^'"]*['"]/],
+    ['application', /from\s+['"](vscode|node:[^'"]+|fs|path|os|child_process|[./]*\/(infrastructure|webview)\/[^'"]*)['"]/],
+    ['webview', /^import(?!\s+type)[^;]*from\s+['"](vscode|node:[^'"]+|[./]*\/(infrastructure|application)\/[^'"]*)['"]/m],
+  ])('keeps src/%s inside its layer', (layer, forbidden) => {
+    const files = collectTsFiles(resolve(process.cwd(), 'src', layer));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(readFileSync(file, 'utf8'), `${file} crosses a layer boundary`).not.toMatch(forbidden);
+    }
+  });
 });

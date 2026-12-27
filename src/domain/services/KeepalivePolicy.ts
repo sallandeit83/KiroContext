@@ -86,13 +86,7 @@ export class KeepalivePolicy {
     this.sessionId = newSessionId;
     this.enabled = false;
     this.expiryAlertEnabled = false;
-    this.triggeredCount = 0;
-    this.circuitTripped = false;
-    this.tripReason = null;
-    this.lastTriggeredAnchorMs = null;
-    this.lastAlertAnchorMs = null;
-    this.consecutiveFailures = 0;
-    this.awaitingVerification = false;
+    this.reset();
   }
 
   reset(): void {

@@ -5,6 +5,7 @@ import type {
   KeepaliveTransportPort,
 } from '../domain/ports/KeepaliveTransportPort';
 import type { KeepaliveConfig, KeepalivePolicy, KeepaliveState } from '../domain/services/KeepalivePolicy';
+import { AutoSendChannel, type EnableResult } from './AutoSendChannel';
 
 export interface KeepaliveTransportInfo {
   readonly mode: KeepaliveTransportMode;
@@ -29,16 +30,12 @@ export interface KeepaliveTickInput {
 
 export interface KeepaliveTickResult {
   readonly alertTriggered: boolean;
-  readonly alertResult?: KeepaliveSendResult;
+  /** Settles when the user dismisses the popup; callers must not block other work on it. */
+  readonly alertDone?: Promise<KeepaliveSendResult>;
   readonly autoTriggered: boolean;
   readonly autoResult?: KeepaliveSendResult;
   readonly circuitJustTripped: boolean;
   readonly maxReachedNow: boolean;
-}
-
-export interface SetAutoEnabledResult {
-  readonly ok: boolean;
-  readonly reason?: string;
 }
 
 export interface TurnOutcomeResult {
@@ -47,58 +44,41 @@ export interface TurnOutcomeResult {
 }
 
 export class KeepaliveCoordinator {
-  private activeAutoTransport: KeepaliveTransportPort | null = null;
+  private readonly channel: AutoSendChannel;
   private busy = false;
 
   constructor(
     private readonly policy: KeepalivePolicy,
-    private readonly autoTransports: readonly KeepaliveTransportPort[],
+    autoTransports: readonly KeepaliveTransportPort[],
     private readonly alertTransport: KeepaliveTransportPort,
-  ) {}
+  ) {
+    this.channel = new AutoSendChannel(autoTransports);
+  }
 
   async probeTransport(): Promise<KeepaliveTransportInfo> {
-    this.activeAutoTransport = null;
-    for (const transport of this.autoTransports) {
-      if (!transport.supportsAutoSend) {
-        continue;
-      }
-      try {
-        if (await transport.isAvailable()) {
-          this.activeAutoTransport = transport;
-          break;
-        }
-      } catch {
-        // Probe failure on one transport simply skips to the next candidate
-      }
-    }
+    await this.channel.probe();
     return this.getTransportInfo();
   }
 
   getTransportInfo(): KeepaliveTransportInfo {
-    const active = this.activeAutoTransport ?? this.alertTransport;
+    const active = this.channel.active ?? this.alertTransport;
     return {
       mode: active.mode,
       label: active.label,
       hint: active.hint,
-      autoSendSupported: this.activeAutoTransport !== null,
+      autoSendSupported: this.channel.active !== null,
     };
   }
 
-  setAutoEnabled(enabled: boolean): SetAutoEnabledResult {
+  setAutoEnabled(enabled: boolean): EnableResult {
     if (!enabled) {
       this.policy.setEnabled(false);
       return { ok: true };
     }
-    if (!this.activeAutoTransport) {
+    if (!this.channel.active) {
       return { ok: false, reason: '当前环境未检测到可用的自动续温通道' };
     }
-    const state = this.policy.getState();
-    if (state.circuitTripped) {
-      return { ok: false, reason: state.tripReason ?? '断路器已熔断，请先重置' };
-    }
-    if (state.triggeredCount >= state.maxCount) {
-      return { ok: false, reason: '本会话已达续温次数上限，请先重置' };
-    }
+    // Re-checking the switch after a limit or circuit trip restarts the count (handled by the policy)
     this.policy.setEnabled(true);
     return { ok: true };
   }
@@ -109,10 +89,6 @@ export class KeepaliveCoordinator {
 
   updateConfig(config: Partial<KeepaliveConfig>): void {
     this.policy.updateConfig(config);
-  }
-
-  reset(): void {
-    this.policy.reset();
   }
 
   onSessionChanged(newSessionId: string | null): void {
@@ -141,137 +117,76 @@ export class KeepaliveCoordinator {
   }
 
   async tick(input: KeepaliveTickInput): Promise<KeepaliveTickResult> {
-    if (this.busy || input.lastLlmAtMs === null) {
-      return {
-        alertTriggered: false,
-        autoTriggered: false,
-        circuitJustTripped: false,
-        maxReachedNow: false,
-      };
+    const anchorMs = input.lastLlmAtMs;
+    const idle = {
+      alertTriggered: false,
+      autoTriggered: false,
+      circuitJustTripped: false,
+      maxReachedNow: false,
+    };
+    if (anchorMs === null) {
+      return idle;
     }
 
+    // 1. Independent expiry popup (never consumes keepalive count, trips the circuit or holds the send lock)
+    const alertDone = this.raiseExpiryAlert(input, anchorMs);
+    const alert = alertDone ? { alertTriggered: true, alertDone } : {};
+    if (this.busy) {
+      return { ...idle, ...alert };
+    }
+
+    // 2. Auto keepalive (strictly guarded by KeepalivePolicy)
     this.busy = true;
     try {
-      const anchorMs = input.lastLlmAtMs;
-      let alertTriggered = false;
-      let alertResult: KeepaliveSendResult | undefined;
-
-      // 1. Independent expiry popup alert (never consumes keepalive count or trips circuit)
-      if (
-        this.policy.evaluateExpiryAlert({
-          remainingTtlSec: input.remainingTtlSec,
-          lastLlmAtMs: anchorMs,
-        })
-      ) {
-        alertTriggered = true;
-        try {
-          alertResult = await this.alertTransport.send(input.sessionId, input.promptText);
-        } catch (err) {
-          alertResult = {
-            ok: false,
-            mode: this.alertTransport.mode,
-            message: err instanceof Error ? err.message : String(err),
-          };
-        }
-        this.policy.recordExpiryAlert(anchorMs);
-      }
-
-      // 2. Auto keepalive (strictly guarded by KeepalivePolicy)
       const decision = this.policy.evaluate({
         remainingTtlSec: input.remainingTtlSec,
         lastLlmAtMs: anchorMs,
       });
       if (!decision.shouldTrigger) {
-        return {
-          alertTriggered,
-          alertResult,
-          autoTriggered: false,
-          circuitJustTripped: false,
-          maxReachedNow: false,
-        };
+        return { ...idle, ...alert };
       }
 
-      const sendResult = await this.sendViaAutoChain(input.sessionId, input.promptText);
+      const autoResult = await this.channel.send(input.sessionId, input.promptText, '未检测到可用的自动续温通道');
       const prevState = this.policy.getState();
-
-      if (sendResult.ok) {
+      if (autoResult.ok) {
         this.policy.recordSuccess(anchorMs);
-        const nextState = this.policy.getState();
-        return {
-          alertTriggered,
-          alertResult,
-          autoTriggered: true,
-          autoResult: sendResult,
-          circuitJustTripped: false,
-          maxReachedNow: prevState.triggeredCount < prevState.maxCount && nextState.triggeredCount >= nextState.maxCount,
-        };
+      } else {
+        this.policy.recordFailure(anchorMs, autoResult.message);
       }
-
-      this.policy.recordFailure(anchorMs, sendResult.message);
       const nextState = this.policy.getState();
       return {
-        alertTriggered,
-        alertResult,
+        ...idle,
+        ...alert,
         autoTriggered: true,
-        autoResult: sendResult,
+        autoResult,
         circuitJustTripped: !prevState.circuitTripped && nextState.circuitTripped,
-        maxReachedNow: false,
+        maxReachedNow:
+          autoResult.ok &&
+          prevState.triggeredCount < prevState.maxCount &&
+          nextState.triggeredCount >= nextState.maxCount,
       };
     } finally {
       this.busy = false;
     }
   }
 
-  private async sendViaAutoChain(
-    sessionId: string,
-    promptText: string,
-  ): Promise<KeepaliveSendResult> {
-    let firstFailure: KeepaliveSendResult | null = null;
-
-    for (const transport of this.autoTransports) {
-      if (!transport.supportsAutoSend) {
-        continue;
-      }
-      let available = false;
-      try {
-        available = await transport.isAvailable();
-      } catch {
-        available = false;
-      }
-      if (!available) {
-        continue;
-      }
-
-      try {
-        const res = await transport.send(sessionId, promptText);
-        if (res.ok) {
-          this.activeAutoTransport = transport;
-          return res;
-        }
-        if (!firstFailure) {
-          firstFailure = res;
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!firstFailure) {
-          firstFailure = {
-            ok: false,
-            mode: transport.mode,
-            message,
-          };
-        }
-      }
+  private raiseExpiryAlert(
+    input: KeepaliveTickInput,
+    anchorMs: number,
+  ): Promise<KeepaliveSendResult> | null {
+    const due = this.policy.evaluateExpiryAlert({
+      remainingTtlSec: input.remainingTtlSec,
+      lastLlmAtMs: anchorMs,
+    });
+    if (!due) {
+      return null;
     }
-
-    if (firstFailure) {
-      return firstFailure;
-    }
-
-    this.activeAutoTransport = null;
-    return {
+    // Recorded before the popup resolves so later ticks do not raise it again
+    this.policy.recordExpiryAlert(anchorMs);
+    return this.alertTransport.send(input.sessionId, input.promptText).catch((err: unknown) => ({
       ok: false,
       mode: this.alertTransport.mode,
-      message: '未检测到可用的自动续温通道',
-    };
+      message: err instanceof Error ? err.message : String(err),
+    }));
   }
 }

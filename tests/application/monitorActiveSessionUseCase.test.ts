@@ -56,8 +56,9 @@ describe('MonitorActiveSessionUseCase', () => {
     expect(state.cacheReport.kpi.missCount).toBe(1);
     expect(state.ttlWindow.ttlSec).toBe(300);
     expect(state.ttlWindow.source).toBe('session');
-    expect(state.remainingTtlSec).toBe(240);
-    expect(state.ttlHealth).toBe('safe');
+    const anchorMs = state.cacheReport.llmActivity.effectiveLastLlmAtMs;
+    expect(state.ttlWindow.remainingSecAt(anchorMs, t0 + 682_005)).toBe(240);
+    expect(state.ttlWindow.statusAt(anchorMs, t0 + 682_005)).toBe('safe');
 
     const persisted = await store.load('claude-opus-5.5');
     expect(persisted?.observations).toHaveLength(2);

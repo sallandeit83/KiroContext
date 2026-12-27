@@ -39,6 +39,12 @@ interface StoredDoc {
   cjkChars: number;
 }
 
+interface FixedDocGroup {
+  files: string[];
+  chars: number;
+  cjkChars: number;
+}
+
 export interface CompositionAnalyzeOptions {
   readonly anchoredTotalTokens?: number;
   readonly firstStepContextTokens?: number;
@@ -93,6 +99,15 @@ export class ContextCompositionAnalyzer {
     let firstStepConvChars = 0;
     let firstStepConvCjk = 0;
 
+    const addConversation = (key: ConversationCategoryKey, chars: number, cjkChars: number): void => {
+      convBuckets[key].chars += chars;
+      convBuckets[key].cjkChars += cjkChars;
+      if (!firstStepSeen) {
+        firstStepConvChars += chars;
+        firstStepConvCjk += cjkChars;
+      }
+    };
+
     const recordSteeringDoc = (doc: {
       readonly id: string;
       readonly displayName?: string;
@@ -129,23 +144,12 @@ export class ContextCompositionAnalyzer {
           break;
         }
         case 'user': {
-          convBuckets.userInput.chars += event.chars;
-          convBuckets.userInput.cjkChars += event.cjkChars;
-          if (!firstStepSeen) {
-            firstStepConvChars += event.chars;
-            firstStepConvCjk += event.cjkChars;
-          }
+          addConversation('userInput', event.chars, event.cjkChars);
           break;
         }
         case 'assistant': {
-          const target =
-            event.operationType === 'Reasoning' ? convBuckets.reasoning : convBuckets.assistantSay;
-          target.chars += event.chars;
-          target.cjkChars += event.cjkChars;
-          if (!firstStepSeen) {
-            firstStepConvChars += event.chars;
-            firstStepConvCjk += event.cjkChars;
-          }
+          const key = event.operationType === 'Reasoning' ? 'reasoning' : 'assistantSay';
+          addConversation(key, event.chars, event.cjkChars);
           break;
         }
         case 'tool_call': {
@@ -155,25 +159,13 @@ export class ContextCompositionAnalyzer {
           if (event.serverName && event.serverName.trim()) {
             loadedMcpServers.add(event.serverName.trim().toLowerCase());
           }
-          convBuckets.toolCall.chars += event.argsChars;
-          convBuckets.toolCall.cjkChars += event.argsCjkChars;
-          if (!firstStepSeen) {
-            firstStepConvChars += event.argsChars;
-            firstStepConvCjk += event.argsCjkChars;
-          }
+          addConversation('toolCall', event.argsChars, event.argsCjkChars);
           break;
         }
         case 'tool_result': {
           const toolName = toolNameByCallId.get(event.toolCallId) ?? '';
-          const target = FILE_READ_TOOLS.has(toolName)
-            ? convBuckets.fileRead
-            : convBuckets.toolOutput;
-          target.chars += event.chars;
-          target.cjkChars += event.cjkChars;
-          if (!firstStepSeen) {
-            firstStepConvChars += event.chars;
-            firstStepConvCjk += event.cjkChars;
-          }
+          const key = FILE_READ_TOOLS.has(toolName) ? 'fileRead' : 'toolOutput';
+          addConversation(key, event.chars, event.cjkChars);
           break;
         }
         case 'context_usage': {
@@ -198,47 +190,44 @@ export class ContextCompositionAnalyzer {
 
     // Separate AGENTS.md vs Steering from session_start / steering_inclusion,
     // hydrating URI-only (chars === 0) entries from on-disk workspace stats.
-    const sessionAgentsFiles: string[] = [];
-    let sessionAgentsChars = 0;
-    let sessionAgentsCjk = 0;
-    const sessionSteeringFiles: string[] = [];
-    let sessionSteeringChars = 0;
-    let sessionSteeringCjk = 0;
+    const sessionAgents: FixedDocGroup = { files: [], chars: 0, cjkChars: 0 };
+    const sessionSteering: FixedDocGroup = { files: [], chars: 0, cjkChars: 0 };
+    const diskAgents =
+      ext && ext.agentsMdChars > 0
+        ? { chars: ext.agentsMdChars, cjkChars: ext.agentsMdCjkChars }
+        : undefined;
 
     for (const doc of steeringDocsByKey.values()) {
-      if (isAgentsFile(doc.id, doc.name)) {
-        sessionAgentsFiles.push(doc.name);
-        if (doc.chars > 0) {
-          sessionAgentsChars += doc.chars;
-          sessionAgentsCjk += doc.cjkChars;
-        } else if (ext && ext.agentsMdChars > 0) {
-          sessionAgentsChars += ext.agentsMdChars;
-          sessionAgentsCjk += ext.agentsMdCjkChars;
-        }
-      } else {
-        sessionSteeringFiles.push(doc.name);
-        if (doc.chars > 0) {
-          sessionSteeringChars += doc.chars;
-          sessionSteeringCjk += doc.cjkChars;
-        } else {
-          const disk = extSteeringByKey.get(normalizeDocKey(doc.name));
-          if (disk) {
-            sessionSteeringChars += disk.chars;
-            sessionSteeringCjk += disk.cjkChars;
-          }
-        }
-      }
+      const isAgents = isAgentsFile(doc.id, doc.name);
+      const group = isAgents ? sessionAgents : sessionSteering;
+      const size =
+        doc.chars > 0
+          ? doc
+          : isAgents
+            ? diskAgents
+            : extSteeringByKey.get(normalizeDocKey(doc.name));
+      group.files.push(doc.name);
+      group.chars += size?.chars ?? 0;
+      group.cjkChars += size?.cjkChars ?? 0;
     }
 
-    const hasSessionAgents = sessionAgentsFiles.length > 0;
-    const agentsFiles = hasSessionAgents ? sessionAgentsFiles : [...(ext?.agentsMdFiles ?? [])];
-    const agentsChars = hasSessionAgents ? sessionAgentsChars : (ext?.agentsMdChars ?? 0);
-    const agentsCjk = hasSessionAgents ? sessionAgentsCjk : (ext?.agentsMdCjkChars ?? 0);
-
-    const hasSessionSteering = sessionSteeringFiles.length > 0;
-    const steeringFiles = hasSessionSteering ? sessionSteeringFiles : [...(ext?.steeringFiles ?? [])];
-    const steeringChars = hasSessionSteering ? sessionSteeringChars : (ext?.steeringChars ?? 0);
-    const steeringCjk = hasSessionSteering ? sessionSteeringCjk : (ext?.steeringCjkChars ?? 0);
+    // What the session reports wins; otherwise fall back to the files found on disk
+    const agents: FixedDocGroup =
+      sessionAgents.files.length > 0
+        ? sessionAgents
+        : {
+            files: [...(ext?.agentsMdFiles ?? [])],
+            chars: ext?.agentsMdChars ?? 0,
+            cjkChars: ext?.agentsMdCjkChars ?? 0,
+          };
+    const steering: FixedDocGroup =
+      sessionSteering.files.length > 0
+        ? sessionSteering
+        : {
+            files: [...(ext?.steeringFiles ?? [])],
+            chars: ext?.steeringChars ?? 0,
+            cjkChars: ext?.steeringCjkChars ?? 0,
+          };
 
     const skillNames = [...(ext?.skillNames ?? [])];
     const skillChars = ext?.skillChars ?? 0;
@@ -249,8 +238,8 @@ export class ContextCompositionAnalyzer {
     const rawMcpTokens =
       (ext?.mcpEstimatedTokens ?? 0) + loadedServerCount * ESTIMATED_TOKENS_PER_LOADED_MCP_SERVER;
 
-    const rawAgentsTokens = estimateTokensFromCounts(agentsChars, agentsCjk);
-    const rawSteeringTokens = estimateTokensFromCounts(steeringChars, steeringCjk);
+    const rawAgentsTokens = estimateTokensFromCounts(agents.chars, agents.cjkChars);
+    const rawSteeringTokens = estimateTokensFromCounts(steering.chars, steering.cjkChars);
     const rawSkillTokens = estimateTokensFromCounts(skillChars, skillCjk);
     const rawSystemPrefixTokens = estimateTokensFromCounts(basePrefixChars, basePrefixCjk);
     const rawVisibleFixedTokens =
@@ -265,15 +254,17 @@ export class ContextCompositionAnalyzer {
 
     const rawFixedTokens = rawVisibleFixedTokens + rawKiroBuiltInTokens;
 
-    const prefixChars = agentsChars + steeringChars + skillChars + basePrefixChars;
+    const prefixChars = agents.chars + steering.chars + skillChars + basePrefixChars;
 
+    const tokensOf = (key: ConversationCategoryKey): number =>
+      estimateTokensFromCounts(convBuckets[key].chars, convBuckets[key].cjkChars);
     const rawConvTokens: Record<ConversationCategoryKey, number> = {
-      reasoning: estimateTokensFromCounts(convBuckets.reasoning.chars, convBuckets.reasoning.cjkChars),
-      fileRead: estimateTokensFromCounts(convBuckets.fileRead.chars, convBuckets.fileRead.cjkChars),
-      toolOutput: estimateTokensFromCounts(convBuckets.toolOutput.chars, convBuckets.toolOutput.cjkChars),
-      assistantSay: estimateTokensFromCounts(convBuckets.assistantSay.chars, convBuckets.assistantSay.cjkChars),
-      userInput: estimateTokensFromCounts(convBuckets.userInput.chars, convBuckets.userInput.cjkChars),
-      toolCall: estimateTokensFromCounts(convBuckets.toolCall.chars, convBuckets.toolCall.cjkChars),
+      reasoning: tokensOf('reasoning'),
+      fileRead: tokensOf('fileRead'),
+      toolOutput: tokensOf('toolOutput'),
+      assistantSay: tokensOf('assistantSay'),
+      userInput: tokensOf('userInput'),
+      toolCall: tokensOf('toolCall'),
     };
 
     const rawConvTotalTokens = Object.values(rawConvTokens).reduce((sum, n) => sum + n, 0);
@@ -346,8 +337,8 @@ export class ContextCompositionAnalyzer {
       kiroBuiltInTokens;
 
     const fixedPromptBreakdown: FixedPromptBreakdown = {
-      agentsMd: { files: agentsFiles, chars: agentsChars, estimatedTokens: agentsTokens },
-      steering: { files: steeringFiles, chars: steeringChars, estimatedTokens: steeringTokens },
+      agentsMd: { files: agents.files, chars: agents.chars, estimatedTokens: agentsTokens },
+      steering: { files: steering.files, chars: steering.chars, estimatedTokens: steeringTokens },
       skills: { names: skillNames, chars: skillChars, estimatedTokens: skillTokens },
       mcp: {
         enabledServerCount: mcpServerNames.length,
@@ -359,24 +350,15 @@ export class ContextCompositionAnalyzer {
       ...(kiroBuiltInTokens > 0 ? { kiroBuiltIn: { estimatedTokens: kiroBuiltInTokens } } : {}),
     };
 
+    const scaled = (key: ConversationCategoryKey): number => Math.round(rawConvTokens[key] * convScale);
     const tokensByKey: Record<CompositionCategoryKey, number> = {
       projectPrompts: projectPromptsTokens,
-      reasoning: Math.round(rawConvTokens.reasoning * convScale),
-      fileRead: Math.round(rawConvTokens.fileRead * convScale),
-      toolOutput: Math.round(rawConvTokens.toolOutput * convScale),
-      assistantSay: Math.round(rawConvTokens.assistantSay * convScale),
-      userInput: Math.round(rawConvTokens.userInput * convScale),
-      toolCall: Math.round(rawConvTokens.toolCall * convScale),
-    };
-
-    const charsByKey: Record<CompositionCategoryKey, number> = {
-      projectPrompts: prefixChars,
-      reasoning: convBuckets.reasoning.chars,
-      fileRead: convBuckets.fileRead.chars,
-      toolOutput: convBuckets.toolOutput.chars,
-      assistantSay: convBuckets.assistantSay.chars,
-      userInput: convBuckets.userInput.chars,
-      toolCall: convBuckets.toolCall.chars,
+      reasoning: scaled('reasoning'),
+      fileRead: scaled('fileRead'),
+      toolOutput: scaled('toolOutput'),
+      assistantSay: scaled('assistantSay'),
+      userInput: scaled('userInput'),
+      toolCall: scaled('toolCall'),
     };
 
     const totalUsedTokens = Object.values(tokensByKey).reduce((sum, n) => sum + n, 0);
@@ -386,7 +368,7 @@ export class ContextCompositionAnalyzer {
 
     const categories: CompositionCategorySlice[] = CATEGORY_META.map(({ key, label }) => {
       const estimatedTokens = tokensByKey[key];
-      const chars = charsByKey[key];
+      const chars = key === 'projectPrompts' ? prefixChars : convBuckets[key].chars;
       const percentage =
         totalUsedTokens > 0 ? Number(((estimatedTokens / totalUsedTokens) * 100).toFixed(1)) : 0;
       if (estimatedTokens > highestTokens) {

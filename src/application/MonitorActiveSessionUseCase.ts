@@ -14,7 +14,7 @@ import {
 } from '../domain/services/EmpiricalTtlCalibrator';
 import { filterModifiedCodeFiles } from '../domain/services/ModifiedFileFilter';
 import { ContextUsage } from '../domain/value-objects/ContextUsage';
-import type { TtlHealthStatus, TtlWindow } from '../domain/value-objects/TtlWindow';
+import type { TtlWindow } from '../domain/value-objects/TtlWindow';
 
 export interface MonitorEvaluateInput {
   readonly session: SessionSummary;
@@ -30,10 +30,7 @@ export interface SessionMonitorState {
   readonly composition: ContextComposition;
   readonly cacheReport: CacheEvaluationReport;
   readonly ttlWindow: TtlWindow;
-  readonly remainingTtlSec: number;
-  readonly ttlHealth: TtlHealthStatus;
   readonly modifiedFiles: readonly string[];
-  readonly lastUpdatedAtMs: number;
 }
 
 export class MonitorActiveSessionUseCase {
@@ -123,10 +120,6 @@ export class MonitorActiveSessionUseCase {
       missAttribution: attributed.summary,
     };
 
-    const ttlAnchorMs = calibratedCacheReport.llmActivity.effectiveLastLlmAtMs;
-    const remainingTtlSec = ttlWindow.remainingSecAt(ttlAnchorMs, nowMs);
-    const ttlHealth = ttlWindow.statusAt(ttlAnchorMs, nowMs);
-
     const modifiedFileSet = new Set<string>();
     for (const evt of input.events) {
       if (evt.type === 'tool_call') {
@@ -153,10 +146,7 @@ export class MonitorActiveSessionUseCase {
       composition,
       cacheReport: calibratedCacheReport,
       ttlWindow,
-      remainingTtlSec,
-      ttlHealth,
       modifiedFiles: filterModifiedCodeFiles([...modifiedFileSet]).sort(),
-      lastUpdatedAtMs: nowMs,
     };
   }
 }

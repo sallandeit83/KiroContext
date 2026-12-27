@@ -1,6 +1,8 @@
-import { access, copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { getOwn, getString, isRecord } from '../../domain/jsonGuards';
 import type { McpRuntimeVersions } from '../../domain/ports/McpConfigPort';
+import { pathExists, readJsonRecord } from '../fsSafe';
 
 interface McpBundleManifest {
   readonly bundleVersion?: string;
@@ -21,57 +23,18 @@ export interface BundledMcpSyncResult {
   readonly error?: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
-}
-
-async function exists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function readManifest(dir: string): Promise<McpBundleManifest | null> {
-  try {
-    const raw = await readFile(join(dir, 'manifest.json'), 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) {
-      return null;
-    }
-    const fastRaw = getOwn(parsed, 'fast');
-    const ctxRaw = getOwn(parsed, 'context');
-    return {
-      bundleVersion: typeof getOwn(parsed, 'bundleVersion') === 'string'
-        ? (getOwn(parsed, 'bundleVersion') as string)
-        : undefined,
-      fast: isRecord(fastRaw)
-        ? {
-            version: typeof getOwn(fastRaw, 'version') === 'string'
-              ? (getOwn(fastRaw, 'version') as string)
-              : undefined,
-            sha256: typeof getOwn(fastRaw, 'sha256') === 'string'
-              ? (getOwn(fastRaw, 'sha256') as string)
-              : undefined,
-          }
-        : undefined,
-      context: isRecord(ctxRaw)
-        ? {
-            version: typeof getOwn(ctxRaw, 'version') === 'string'
-              ? (getOwn(ctxRaw, 'version') as string)
-              : undefined,
-          }
-        : undefined,
-    };
-  } catch {
+  const parsed = await readJsonRecord(join(dir, 'manifest.json'));
+  if (!parsed) {
     return null;
   }
+  const fast = getOwn(parsed, 'fast');
+  const context = getOwn(parsed, 'context');
+  return {
+    bundleVersion: getString(parsed, 'bundleVersion'),
+    fast: isRecord(fast) ? { version: getString(fast, 'version'), sha256: getString(fast, 'sha256') } : undefined,
+    context: isRecord(context) ? { version: getString(context, 'version') } : undefined,
+  };
 }
 
 export async function readMcpManifestVersions(dir: string): Promise<McpRuntimeVersions | undefined> {
@@ -124,8 +87,8 @@ async function copyDirectoryRecursive(
 export class BundledMcpRuntimeSyncer {
   async sync(bundledDir: string, managedDir: string): Promise<BundledMcpSyncResult> {
     const [fastOk, ctxOk] = await Promise.all([
-      exists(join(bundledDir, 'fast', 'mcp-server.mjs')),
-      exists(join(bundledDir, 'context', 'server.js')),
+      pathExists(join(bundledDir, 'fast', 'mcp-server.mjs')),
+      pathExists(join(bundledDir, 'context', 'server.js')),
     ]);
     if (!fastOk || !ctxOk) {
       return {
@@ -143,9 +106,9 @@ export class BundledMcpRuntimeSyncer {
         : undefined;
 
     const [dstFastOk, dstCtxOk, dstPkgOk, dstManifest] = await Promise.all([
-      exists(join(managedDir, 'fast', 'mcp-server.mjs')),
-      exists(join(managedDir, 'context', 'server.js')),
-      exists(join(managedDir, 'package.json')),
+      pathExists(join(managedDir, 'fast', 'mcp-server.mjs')),
+      pathExists(join(managedDir, 'context', 'server.js')),
+      pathExists(join(managedDir, 'package.json')),
       readManifest(managedDir),
     ]);
 
@@ -161,7 +124,7 @@ export class BundledMcpRuntimeSyncer {
     try {
       // Copy all runtime files first, then commit manifest.json last so partial syncs auto-heal
       await copyDirectoryRecursive(bundledDir, managedDir, 'manifest.json');
-      if (await exists(join(bundledDir, 'manifest.json'))) {
+      if (await pathExists(join(bundledDir, 'manifest.json'))) {
         const manifestRaw = await readFile(join(bundledDir, 'manifest.json'), 'utf8');
         await writeFile(join(managedDir, 'manifest.json'), manifestRaw, 'utf8');
       }

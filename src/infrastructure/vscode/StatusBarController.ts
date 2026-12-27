@@ -1,13 +1,7 @@
 import * as vscode from 'vscode';
 import type { LlmActivityPhase } from '../../domain/models/TurnMetric';
 import type { TtlHealthStatus } from '../../domain/value-objects/TtlWindow';
-
-function formatMinSec(sec: number): string {
-  const safe = Math.max(0, Math.floor(sec));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
-}
+import { formatDurationSec } from '../../domain/formatDuration';
 
 export class StatusBarController implements vscode.Disposable {
   private readonly item: vscode.StatusBarItem;
@@ -64,14 +58,14 @@ export class StatusBarController implements vscode.Disposable {
       this.item.backgroundColor = undefined;
     } else {
       const icon = params.health === 'danger' ? '$(warning)' : '$(flame)';
-      this.item.text = `${icon} TTL ${formatMinSec(params.remainingSec)} | Ctx ${ctxText}${kaBadge}`;
+      this.item.text = `${icon} TTL ${formatDurationSec(params.remainingSec)} | Ctx ${ctxText}${kaBadge}`;
       this.item.backgroundColor =
         params.health === 'danger'
           ? new vscode.ThemeColor('statusBarItem.warningBackground')
           : undefined;
     }
 
-    this.item.tooltip = `KiroContext · ${params.title}\n剩余 TTL: ${formatMinSec(params.remainingSec)} / ${formatMinSec(params.ttlSec)}\n上下文占用: ${ctxText}\n点击打开侧边栏`;
+    this.item.tooltip = `KiroContext · ${params.title}\n剩余 TTL: ${formatDurationSec(params.remainingSec)} / ${formatDurationSec(params.ttlSec)}\n上下文占用: ${ctxText}\n点击打开侧边栏`;
   }
 
   dispose(): void {

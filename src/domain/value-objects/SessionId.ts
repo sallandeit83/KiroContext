@@ -16,7 +16,4 @@ export class SessionId {
     return `${this.value.slice(0, 9)}...${this.value.slice(-3)}`;
   }
 
-  equals(other: SessionId): boolean {
-    return this.value === other.value;
-  }
 }

@@ -1,17 +1,11 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getOwn, getString, isRecord } from '../../domain/jsonGuards';
 import type { SessionSummary } from '../../domain/models/SessionSnapshot';
 import type { SessionSourcePort } from '../../domain/ports/SessionSourcePort';
+import { readJsonRecord } from '../fsSafe';
 import { SnapshotDiffCollector } from './SnapshotDiffCollector';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
-}
 
 function normalizePath(rawPath: string): string {
   const unified = rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '');
@@ -27,16 +21,6 @@ function toStringArray(raw: unknown): string[] {
     return [];
   }
   return raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
-}
-
-async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
-  try {
-    const raw = await readFile(filePath, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
 }
 
 export class KiroSessionLocator implements SessionSourcePort {
@@ -67,7 +51,7 @@ export class KiroSessionLocator implements SessionSourcePort {
       }
       const wsHash = dirent.name;
       const wsDir = join(sessionsRoot, wsHash);
-      const indexJson = await readJsonSafe(join(wsDir, '.index', 'index.json'));
+      const indexJson = await readJsonRecord(join(wsDir, '.index', 'index.json'));
       const rawEntries = indexJson ? getOwn(indexJson, 'entries') : undefined;
       if (!Array.isArray(rawEntries)) {
         continue;
@@ -77,8 +61,8 @@ export class KiroSessionLocator implements SessionSourcePort {
         if (!isRecord(rawEntry)) {
           continue;
         }
-        const id = getOwn<string>(rawEntry, 'id');
-        if (typeof id !== 'string' || !id.trim()) {
+        const id = getString(rawEntry, 'id');
+        if (!id?.trim()) {
           continue;
         }
 
@@ -97,14 +81,11 @@ export class KiroSessionLocator implements SessionSourcePort {
         const fallback: Partial<SessionSummary> = {
           id,
           workspaceHash: wsHash,
-          title: typeof getOwn(rawEntry, 'title') === 'string' ? (getOwn<string>(rawEntry, 'title') ?? id) : id,
+          title: getString(rawEntry, 'title') ?? id,
           workspacePaths: entryWsPaths.length > 0 ? entryWsPaths : entryRootPaths,
-          status: typeof getOwn(rawEntry, 'status') === 'string' ? (getOwn<string>(rawEntry, 'status') ?? 'unknown') : 'unknown',
-          createdAt: typeof getOwn(rawEntry, 'createdAt') === 'string' ? (getOwn<string>(rawEntry, 'createdAt') ?? '') : '',
-          lastModifiedAt:
-            typeof getOwn(rawEntry, 'lastModifiedAt') === 'string'
-              ? (getOwn<string>(rawEntry, 'lastModifiedAt') ?? '')
-              : '',
+          status: getString(rawEntry, 'status') ?? 'unknown',
+          createdAt: getString(rawEntry, 'createdAt') ?? '',
+          lastModifiedAt: getString(rawEntry, 'lastModifiedAt') ?? '',
           sessionDir,
         };
 
@@ -128,72 +109,46 @@ export class KiroSessionLocator implements SessionSourcePort {
     sessionDir: string,
     fallback?: Partial<SessionSummary>,
   ): Promise<SessionSummary | null> {
-    const json = await readJsonSafe(join(sessionDir, 'session.json'));
+    const json = await readJsonRecord(join(sessionDir, 'session.json'));
     if (!json && !fallback?.id) {
       return null;
     }
+    const field = (key: string): string | undefined => (json ? getString(json, key) : undefined);
 
-    const id = (json && typeof getOwn(json, 'id') === 'string' ? getOwn<string>(json, 'id') : undefined) ?? fallback?.id ?? '';
+    const id = field('id') ?? fallback?.id ?? '';
     if (!id) {
       return null;
     }
 
-    const modelId =
-      (json && typeof getOwn(json, 'modelId') === 'string' ? getOwn<string>(json, 'modelId') : undefined) ??
-      fallback?.modelId ??
-      'unknown';
+    const modelId = field('modelId') ?? fallback?.modelId ?? 'unknown';
 
     let modelDisplay = fallback?.modelDisplay ?? modelId;
     if (json) {
       const displayObj = getOwn(json, 'contextSnapshotModelDisplay');
-      const displayText = isRecord(displayObj) ? getOwn(displayObj, 'display') : undefined;
-      const displayModelId = isRecord(displayObj) ? getOwn(displayObj, 'modelId') : undefined;
+      const displayText = isRecord(displayObj) ? getString(displayObj, 'display') : undefined;
+      const displayModelId = isRecord(displayObj) ? getString(displayObj, 'modelId') : undefined;
       const isDisplayConsistent =
-        typeof displayModelId !== 'string' ||
-        !displayModelId.trim() ||
-        normalizeModelId(displayModelId) === normalizeModelId(modelId);
-      if (typeof displayText === 'string' && displayText.trim() && isDisplayConsistent) {
-        modelDisplay = displayText;
-      } else {
-        modelDisplay = modelId;
-      }
+        !displayModelId?.trim() || normalizeModelId(displayModelId) === normalizeModelId(modelId);
+      modelDisplay = displayText?.trim() && isDisplayConsistent ? displayText : modelId;
     }
 
     const workspacePaths = json
       ? toStringArray(getOwn(json, 'workspacePaths'))
       : [...(fallback?.workspacePaths ?? [])];
 
-    const rawEffortLevel = json ? getOwn(json, 'effortLevel') : undefined;
-    const effortLevel =
-      typeof rawEffortLevel === 'string' && rawEffortLevel.trim()
-        ? rawEffortLevel.trim().toLowerCase()
-        : fallback?.effortLevel;
+    const effortLevel = field('effortLevel')?.trim().toLowerCase() || fallback?.effortLevel;
 
     return {
       id,
       workspaceHash: fallback?.workspaceHash ?? '',
-      title:
-        (json && typeof getOwn(json, 'title') === 'string' ? getOwn<string>(json, 'title') : undefined) ??
-        fallback?.title ??
-        id,
+      title: field('title') ?? fallback?.title ?? id,
       modelId,
       modelDisplay,
       ...(effortLevel ? { effortLevel } : {}),
       workspacePaths: workspacePaths.length > 0 ? workspacePaths : [...(fallback?.workspacePaths ?? [])],
-      status:
-        (json && typeof getOwn(json, 'status') === 'string' ? getOwn<string>(json, 'status') : undefined) ??
-        fallback?.status ??
-        'unknown',
-      createdAt:
-        (json && typeof getOwn(json, 'createdAt') === 'string' ? getOwn<string>(json, 'createdAt') : undefined) ??
-        fallback?.createdAt ??
-        '',
-      lastModifiedAt:
-        (json && typeof getOwn(json, 'lastModifiedAt') === 'string'
-          ? getOwn<string>(json, 'lastModifiedAt')
-          : undefined) ??
-        fallback?.lastModifiedAt ??
-        '',
+      status: field('status') ?? fallback?.status ?? 'unknown',
+      createdAt: field('createdAt') ?? fallback?.createdAt ?? '',
+      lastModifiedAt: field('lastModifiedAt') ?? fallback?.lastModifiedAt ?? '',
       sessionDir,
     };
   }

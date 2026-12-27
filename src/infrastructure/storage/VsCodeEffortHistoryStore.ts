@@ -1,11 +1,5 @@
-import type { ParsedSessionEvent } from '../../domain/models/SessionSnapshot';
+import type { EffortChangeRecord, EffortHistoryPort } from '../../domain/ports/EffortHistoryPort';
 import type { MementoLike } from './VsCodeCalibrationStore';
-
-export interface EffortChangeRecord {
-  readonly timestampMs: number;
-  readonly previousEffortLevel: string;
-  readonly effortLevel: string;
-}
 
 interface StoredSessionEffortState {
   readonly lastEffortLevel: string;
@@ -27,60 +21,7 @@ function normalizeEffort(raw: string | undefined): string | undefined {
   return trimmed || undefined;
 }
 
-export function computeEffortChangeTimestampMs(
-  observedAtMs: number,
-  deltaEvents: readonly ParsedSessionEvent[],
-): number {
-  let anchorMs = observedAtMs;
-  for (const evt of deltaEvents) {
-    if (
-      (evt.type === 'user' || evt.type === 'turn_start' || evt.type === 'credit_split') &&
-      evt.timestampMs > 0 &&
-      evt.timestampMs <= anchorMs
-    ) {
-      anchorMs = evt.timestampMs - 1;
-    }
-  }
-  return Math.max(1, anchorMs);
-}
-
-export function mergeEventsWithEffortChanges(
-  events: readonly ParsedSessionEvent[],
-  changes: readonly EffortChangeRecord[],
-): ParsedSessionEvent[] {
-  if (changes.length === 0) {
-    return [...events];
-  }
-  const synthetic: ParsedSessionEvent[] = changes.map((c) => ({
-    type: 'effort_level_change',
-    timestampMs: c.timestampMs,
-    previousEffortLevel: c.previousEffortLevel,
-    effortLevel: c.effortLevel,
-  }));
-
-  const sortedChanges = [...synthetic].sort((a, b) => a.timestampMs - b.timestampMs);
-  const merged: ParsedSessionEvent[] = [];
-  let changeIdx = 0;
-
-  for (const evt of events) {
-    while (
-      changeIdx < sortedChanges.length &&
-      evt.timestampMs > 0 &&
-      sortedChanges[changeIdx]!.timestampMs <= evt.timestampMs
-    ) {
-      merged.push(sortedChanges[changeIdx]!);
-      changeIdx += 1;
-    }
-    merged.push(evt);
-  }
-  while (changeIdx < sortedChanges.length) {
-    merged.push(sortedChanges[changeIdx]!);
-    changeIdx += 1;
-  }
-  return merged;
-}
-
-export class VsCodeEffortHistoryStore {
+export class VsCodeEffortHistoryStore implements EffortHistoryPort {
   constructor(private readonly memento: MementoLike) {}
 
   loadChanges(sessionId: string): EffortChangeRecord[] {

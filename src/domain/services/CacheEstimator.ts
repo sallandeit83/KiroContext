@@ -31,6 +31,18 @@ export interface CacheEvaluateOptions {
 
 const PAIR_WINDOW_MS = 2500;
 
+/** Signals gathered for the LLM step that has not been billed yet. */
+const emptyStepDraft = (
+  requestStartMs?: number,
+): Omit<RawLlmStep, 'timestampMs' | 'mainCredit' | 'contextPct'> => ({
+  requestStartMs,
+  outputChars: 0,
+  hasEffortChange: false,
+  hasCompaction: false,
+  hasMultimodalMedia: false,
+  hasSystemInjection: false,
+});
+
 export class CacheEstimator {
   private readonly registry: ModelPricingRegistry;
   private readonly missAttributor: CacheMissAttributor;
@@ -52,26 +64,16 @@ export class CacheEstimator {
     const attributed = this.missAttributor.attribute(rawTurns, { effectiveTtlSec });
     const turns = attributed.turns;
 
-    let coldCount = 0;
-    let hitCount = 0;
-    let partialCount = 0;
-    let missCount = 0;
+    const counts: Record<CacheVerdict, number> = { COLD: 0, HIT: 0, PARTIAL: 0, MISS: 0 };
     let estimatedSavedCredits = 0;
     let refillWasteCredits = 0;
 
     for (const turn of turns) {
-      if (turn.verdict === 'COLD') {
-        coldCount += 1;
-      } else if (turn.verdict === 'HIT') {
-        hitCount += 1;
-      } else if (turn.verdict === 'PARTIAL') {
-        partialCount += 1;
-      } else {
-        missCount += 1;
-      }
+      counts[turn.verdict] += 1;
       estimatedSavedCredits += turn.estimatedSavedCredit;
       refillWasteCredits += turn.refillWasteCredit;
     }
+    const { COLD: coldCount, HIT: hitCount, PARTIAL: partialCount, MISS: missCount } = counts;
 
     const evaluableCount = hitCount + partialCount + missCount;
     const hitRatePercent =
@@ -163,34 +165,29 @@ export class CacheEstimator {
       }
     };
 
+    const bumpOutput = (ts: number) => {
+      if (ts > 0 && (latestLlmOutputAtMs === null || ts > latestLlmOutputAtMs)) {
+        latestLlmOutputAtMs = ts;
+      }
+      bumpActivity(ts);
+    };
+
     for (const event of events) {
-      if (event.type === 'turn_start') {
-        inTurn = true;
+      if (
+        event.type === 'turn_start' ||
+        event.type === 'turn_end' ||
+        (event.type === 'session_event' && event.category === 'session_pause')
+      ) {
+        inTurn = event.type === 'turn_start';
         pendingToolCalls.clear();
         bumpActivity(event.timestampMs);
-      } else if (event.type === 'turn_end') {
-        inTurn = false;
-        pendingToolCalls.clear();
-        bumpActivity(event.timestampMs);
-      } else if (event.type === 'session_event') {
-        if (event.category === 'session_pause') {
-          inTurn = false;
-          pendingToolCalls.clear();
-          bumpActivity(event.timestampMs);
-        }
       } else if (event.type === 'assistant') {
-        if (event.timestampMs > 0 && (latestLlmOutputAtMs === null || event.timestampMs > latestLlmOutputAtMs)) {
-          latestLlmOutputAtMs = event.timestampMs;
-        }
-        bumpActivity(event.timestampMs);
+        bumpOutput(event.timestampMs);
       } else if (event.type === 'tool_call') {
         if (event.toolCallId) {
           pendingToolCalls.add(event.toolCallId);
         }
-        if (event.timestampMs > 0 && (latestLlmOutputAtMs === null || event.timestampMs > latestLlmOutputAtMs)) {
-          latestLlmOutputAtMs = event.timestampMs;
-        }
-        bumpActivity(event.timestampMs);
+        bumpOutput(event.timestampMs);
       } else if (event.type === 'tool_result') {
         if (event.toolCallId) {
           pendingToolCalls.delete(event.toolCallId);
@@ -232,60 +229,25 @@ export class CacheEstimator {
 
   private extractLlmSteps(events: readonly ParsedSessionEvent[]): RawLlmStep[] {
     const steps: RawLlmStep[] = [];
-    let pendingOutputChars = 0;
+    let draft = emptyStepDraft();
     let pendingCredit: { timestampMs: number; main: number } | null = null;
     let pendingUsage: { timestampMs: number; pct: number } | null = null;
     let lastKnownPct = 0;
     let lastMainCredit: number | null = null;
-    let pendingReasoningModelId: string | undefined;
-    let pendingNoteModelName: string | undefined;
-    let pendingEffortLevel: string | undefined;
-    let pendingEffortChange = false;
-    let pendingCompaction = false;
-    let pendingMultimodalMedia = false;
-    let pendingSystemInjection = false;
-    let pendingRequestStartMs: number | undefined;
     let nextStepRequestStartMs: number | undefined;
     let hasSeenCurrentStepOutput = false;
 
+    const later = (ts: number, current: number | undefined): number | undefined =>
+      ts > 0 && (current === undefined || ts > current) ? ts : current;
     const recordRequestTrigger = (ts: number) => {
-      if (ts > 0 && (pendingRequestStartMs === undefined || ts > pendingRequestStartMs)) {
-        pendingRequestStartMs = ts;
-      }
-    };
-
-    const recordNextStepTrigger = (ts: number) => {
-      if (ts > 0 && (nextStepRequestStartMs === undefined || ts > nextStepRequestStartMs)) {
-        nextStepRequestStartMs = ts;
-      }
+      draft.requestStartMs = later(ts, draft.requestStartMs);
     };
 
     const flushStep = (timestampMs: number, mainCredit: number, contextPct: number) => {
-      steps.push({
-        timestampMs,
-        requestStartMs: pendingRequestStartMs,
-        mainCredit,
-        contextPct,
-        outputChars: pendingOutputChars,
-        reasoningModelId: pendingReasoningModelId,
-        noteModelName: pendingNoteModelName,
-        effortLevel: pendingEffortLevel,
-        hasEffortChange: pendingEffortChange,
-        hasCompaction: pendingCompaction,
-        hasMultimodalMedia: pendingMultimodalMedia,
-        hasSystemInjection: pendingSystemInjection,
-      });
-      pendingOutputChars = 0;
+      steps.push({ ...draft, timestampMs, mainCredit, contextPct });
+      draft = emptyStepDraft(nextStepRequestStartMs);
       pendingCredit = null;
       pendingUsage = null;
-      pendingReasoningModelId = undefined;
-      pendingNoteModelName = undefined;
-      pendingEffortLevel = undefined;
-      pendingEffortChange = false;
-      pendingCompaction = false;
-      pendingMultimodalMedia = false;
-      pendingSystemInjection = false;
-      pendingRequestStartMs = nextStepRequestStartMs;
       nextStepRequestStartMs = undefined;
       hasSeenCurrentStepOutput = false;
     };
@@ -295,80 +257,63 @@ export class CacheEstimator {
 
       if (event.type === 'assistant') {
         hasSeenCurrentStepOutput = true;
-        pendingOutputChars += event.chars;
-        if (event.reasoningModelId) {
-          pendingReasoningModelId = event.reasoningModelId;
-        }
-        if (event.effortLevel) {
-          pendingEffortLevel = event.effortLevel;
-        }
+        draft.outputChars += event.chars;
+        draft.reasoningModelId = event.reasoningModelId || draft.reasoningModelId;
+        draft.effortLevel = event.effortLevel || draft.effortLevel;
         continue;
       }
       if (event.type === 'effort_level_change') {
-        if (event.effortLevel) {
-          pendingEffortLevel = event.effortLevel;
-        }
+        draft.effortLevel = event.effortLevel || draft.effortLevel;
         if (
           hasSeenStep &&
           (!event.previousEffortLevel || event.previousEffortLevel !== event.effortLevel)
         ) {
-          pendingEffortChange = true;
+          draft.hasEffortChange = true;
         }
         continue;
       }
       if (event.type === 'tool_call') {
         hasSeenCurrentStepOutput = true;
-        pendingOutputChars += event.argsChars;
-        continue;
-      }
-      if (event.type === 'user') {
-        recordRequestTrigger(event.timestampMs);
-        if (hasSeenStep && event.hasImages) {
-          pendingMultimodalMedia = true;
-        }
+        draft.outputChars += event.argsChars;
         continue;
       }
       if (event.type === 'turn_start') {
         recordRequestTrigger(event.timestampMs);
         continue;
       }
-      if (event.type === 'tool_result') {
-        if (hasSeenCurrentStepOutput) {
-          // A fast tool_result emitted after assistant/tool_call but before credit_split
-          // triggers the NEXT LLM step and must not overwrite the current step's request start.
-          recordNextStepTrigger(event.timestampMs);
+      if (event.type === 'user' || event.type === 'tool_result') {
+        // A fast tool_result emitted after assistant/tool_call but before credit_split
+        // triggers the NEXT LLM step and must not overwrite the current step's request start.
+        if (event.type === 'tool_result' && hasSeenCurrentStepOutput) {
+          nextStepRequestStartMs = later(event.timestampMs, nextStepRequestStartMs);
         } else {
           recordRequestTrigger(event.timestampMs);
         }
         if (hasSeenStep && event.hasImages) {
-          pendingMultimodalMedia = true;
+          draft.hasMultimodalMedia = true;
         }
         continue;
       }
       if (event.type === 'compaction') {
         if (hasSeenStep) {
-          pendingCompaction = true;
+          draft.hasCompaction = true;
         }
         continue;
       }
-      if (event.type === 'steering_inclusion' || event.type === 'session_start') {
+      if (
+        event.type === 'steering_inclusion' ||
+        event.type === 'session_start' ||
+        event.type === 'hook_invoked'
+      ) {
         if (hasSeenStep) {
-          pendingSystemInjection = true;
-        }
-        continue;
-      }
-      if (event.type === 'hook_invoked') {
-        if (hasSeenStep) {
-          pendingSystemInjection = true;
+          draft.hasSystemInjection = true;
         }
         continue;
       }
       if (event.type === 'agent_note') {
-        if (event.modelName) {
-          pendingNoteModelName = event.modelName;
-        }
+        draft.noteModelName = event.modelName || draft.noteModelName;
         if (hasSeenStep && event.isSystemInjection) {
-          pendingSystemInjection = true;
+          draft.hasSystemInjection = true;
         }
         continue;
       }
@@ -457,25 +402,32 @@ export class CacheEstimator {
         : profile;
       const slopeSpread = Math.max(1e-6, stepProfile.wCold - stepProfile.wWarm);
 
+      const base = {
+        turnIndex,
+        timestampMs: cur.timestampMs,
+        contextPct: cur.contextPct,
+        totalMainCredit: cur.mainCredit,
+        outputChars: cur.outputChars,
+        stepModelId: activeReasoningModelId,
+      };
+      const unmeasured = {
+        adjustedSlope: null,
+        slopePosition: null,
+        estimatedSavedCredit: 0,
+        isCalibrationCandidate: false,
+      };
+
       if (!prev || prev.contextPct <= 0) {
         turns.push({
-          turnIndex,
-          timestampMs: cur.timestampMs,
+          ...base,
+          ...unmeasured,
           stepGapSec: null,
           calibrationGapSec: null,
           prevContextPct: 0,
-          contextPct: cur.contextPct,
           deltaCredit: cur.mainCredit,
-          totalMainCredit: cur.mainCredit,
-          outputChars: cur.outputChars,
-          adjustedSlope: null,
-          slopePosition: null,
           verdict: 'COLD',
           reason: '首轮冷启动',
-          stepModelId: activeReasoningModelId,
-          estimatedSavedCredit: 0,
           refillWasteCredit: 0,
-          isCalibrationCandidate: false,
         });
         continue;
       }
@@ -508,26 +460,17 @@ export class CacheEstimator {
       };
 
       if (curPct < prevPct - 2) {
-        const refillWasteCredit = Math.max(0, slopeSpread * Math.min(prevPct, curPct));
         turns.push({
-          turnIndex,
-          timestampMs: cur.timestampMs,
+          ...base,
+          ...unmeasured,
           stepGapSec,
           calibrationGapSec: minCalibrationGapSec,
           prevContextPct: prevPct,
-          contextPct: curPct,
           deltaCredit,
-          totalMainCredit: cur.mainCredit,
-          outputChars: cur.outputChars,
-          adjustedSlope: null,
-          slopePosition: null,
           verdict: 'MISS',
           reason: `上下文压缩/重置 (${prevPct.toFixed(1)}% → ${curPct.toFixed(1)}%)`,
-          stepModelId: activeReasoningModelId,
           signals,
-          estimatedSavedCredit: 0,
-          refillWasteCredit,
-          isCalibrationCandidate: false,
+          refillWasteCredit: Math.max(0, slopeSpread * Math.min(prevPct, curPct)),
         });
         continue;
       }
@@ -556,8 +499,6 @@ export class CacheEstimator {
       } else if (position >= 0.65 && isLowSnrSmallContextJump) {
         verdict = 'PARTIAL';
         reason = `小上下文大增量（低信噪比，不计失效）`;
-        estimatedSavedCredit = 0;
-        refillWasteCredit = 0;
       } else {
         verdict = 'PARTIAL';
         reason = `灰区部分命中 ${adjustedSlope.toFixed(4)} cr/%`;
@@ -590,20 +531,15 @@ export class CacheEstimator {
         (verdict === 'HIT' || verdict === 'MISS');
 
       turns.push({
-        turnIndex,
-        timestampMs: cur.timestampMs,
+        ...base,
         stepGapSec,
         calibrationGapSec,
         prevContextPct: prevPct,
-        contextPct: curPct,
         deltaCredit,
-        totalMainCredit: cur.mainCredit,
-        outputChars: cur.outputChars,
         adjustedSlope: Number(adjustedSlope.toFixed(5)),
         slopePosition: Number(position.toFixed(4)),
         verdict,
         reason,
-        stepModelId: activeReasoningModelId,
         signals,
         estimatedSavedCredit,
         refillWasteCredit,

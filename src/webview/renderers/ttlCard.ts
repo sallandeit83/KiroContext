@@ -1,3 +1,4 @@
+import { ttlHealthOf } from '../../domain/value-objects/TtlWindow';
 import type { SidebarViewModel } from '../../infrastructure/vscode/WebviewProtocol';
 import { escapeHtml, formatDurationSec } from '../utils/formatters';
 
@@ -23,15 +24,7 @@ export function renderTtlCard(vm: SidebarViewModel, liveRemainingSec: number): s
   const isStreaming = ttl.activityPhase === 'llm_streaming';
   const isToolRunning = ttl.activityPhase === 'tool_running';
 
-  const health = isStreaming
-    ? 'streaming'
-    : liveRemainingSec <= 0
-      ? 'expired'
-      : liveRemainingSec <= 30
-        ? 'danger'
-        : liveRemainingSec <= 90
-          ? 'warn'
-          : 'safe';
+  const health = isStreaming ? 'streaming' : ttlHealthOf(liveRemainingSec);
 
   const ratioPct = isStreaming
     ? 100

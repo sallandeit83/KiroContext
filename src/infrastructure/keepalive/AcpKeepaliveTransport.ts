@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getFiniteNumber, getOwn, getString, isRecord } from '../../domain/jsonGuards';
 import type {
   KeepaliveSendResult,
   KeepaliveTransportPort,
@@ -30,19 +31,6 @@ export interface AcpKeepaliveOptions {
   readonly timeoutMs?: number;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly runner?: AcpPromptRunner;
-}
-
-interface LeaseRecord {
-  readonly pid?: number;
-  readonly clientName?: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
 }
 
 function defaultIsPidAlive(pid: number): boolean {
@@ -299,18 +287,10 @@ export class AcpKeepaliveTransport implements KeepaliveTransportPort {
       return null;
     }
 
-    const lease: LeaseRecord = {
-      pid: typeof getOwn(parsed, 'pid') === 'number' ? getOwn<number>(parsed, 'pid') : undefined,
-      clientName:
-        typeof getOwn(parsed, 'clientName') === 'string'
-          ? getOwn<string>(parsed, 'clientName')
-          : undefined,
-    };
-
-    const isIdeClient =
-      typeof lease.clientName === 'string' && lease.clientName.toLowerCase().includes('kiro-ide');
-    if (isIdeClient && typeof lease.pid === 'number' && this.isPidAlive(lease.pid)) {
-      return `检测到 Kiro IDE 正在持有该会话租约（PID ${lease.pid}），已拒绝 ACP 跨进程写入以避免冲突`;
+    const pid = getFiniteNumber(parsed, 'pid');
+    const clientName = getString(parsed, 'clientName');
+    if (clientName?.toLowerCase().includes('kiro-ide') && pid !== undefined && this.isPidAlive(pid)) {
+      return `检测到 Kiro IDE 正在持有该会话租约（PID ${pid}），已拒绝 ACP 跨进程写入以避免冲突`;
     }
 
     return null;

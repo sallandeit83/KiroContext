@@ -40,37 +40,41 @@ function formatTurnMissCause(turn: TurnMetric): string | null {
   return base;
 }
 
-function renderCauseSpan(label: string, count: number, title?: string): string {
-  const cls = count > 0 ? 'kc-miss-cause-item kc-miss-cause-active' : 'kc-miss-cause-item';
-  const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
-  return `<span class="${cls}"${titleAttr}>${escapeHtml(label)} <strong>${count}</strong></span>`;
+const CAUSE_HINTS: readonly (readonly [Exclude<CacheMissCause, 'prefix_drift'>, string])[] = [
+  ['ttl_idle_expiry', '两轮间隔超过当前生效 TTL'],
+  ['compaction_or_truncation', '上下文显著回落或触发摘要压缩'],
+  ['model_switch', '会话中切换了推理模型'],
+  ['effort_change', '会话中修改了思考强度（effortLevel），会导致提示词缓存失效'],
+  ['system_injection', '会话中动态注入 Steering / Hook / 系统提示（多数末尾追加不会失效，仅作备选线索）'],
+  ['multimodal_media', '用户输入或工具结果携带图片等多模态媒体'],
+];
+
+const causeClass = (count: number): string =>
+  count > 0 ? 'kc-miss-cause-item kc-miss-cause-active' : 'kc-miss-cause-item';
+
+function renderCauseSpan(label: string, count: number, title: string): string {
+  return `<span class="${causeClass(count)}" title="${escapeHtml(title)}">${escapeHtml(label)} <strong>${count}</strong></span>`;
 }
 
 function renderMissAttribution(missAttribution?: CacheMissAttributionSummary): string {
   if (!missAttribution) {
     return '';
   }
-  const c = missAttribution.byCause;
+  const counts = missAttribution.byCause;
   const db = missAttribution.driftBreakdown;
-  const driftCount = c.prefix_drift;
+  const driftCount = counts.prefix_drift;
   const driftDetailText = `全冷 ${db.fullCold} / 部分命中 ${db.partialHit} / 未上报 ${db.unreported}`;
   const driftTip = `原因未定：${driftDetailText}（全冷=接近完整冷重填斜率，部分命中=高冷偏低区间，未上报=缺少配对采样）`;
   const driftInline =
     driftCount > 0
       ? `<span class="kc-miss-drift-detail">（${escapeHtml(driftDetailText)}）</span>`
       : '';
-  const driftCls = driftCount > 0 ? 'kc-miss-cause-item kc-miss-cause-active' : 'kc-miss-cause-item';
-  const driftSpan = `<span class="${driftCls} kc-has-tooltip" title="${escapeHtml(driftTip)}">原因未定 <strong>${driftCount}</strong>${driftInline}</span>`;
+  const driftSpan = `<span class="${causeClass(driftCount)} kc-has-tooltip" title="${escapeHtml(driftTip)}">${MISS_CAUSE_LABEL.prefix_drift} <strong>${driftCount}</strong>${driftInline}</span>`;
 
   const causesRow = `
   <div class="kc-miss-causes">
     <span class="kc-muted">失效归因：</span>
-    ${renderCauseSpan('TTL过期', c.ttl_idle_expiry, '两轮间隔超过当前生效 TTL')}
-    ${renderCauseSpan('压缩', c.compaction_or_truncation, '上下文显著回落或触发摘要压缩')}
-    ${renderCauseSpan('切模型', c.model_switch, '会话中切换了推理模型')}
-    ${renderCauseSpan('思考强度', c.effort_change, '会话中修改了思考强度（effortLevel），会导致提示词缓存失效')}
-    ${renderCauseSpan('系统注入', c.system_injection, '会话中动态注入 Steering / Hook / 系统提示（多数末尾追加不会失效，仅作备选线索）')}
-    ${renderCauseSpan('多模态', c.multimodal_media, '用户输入或工具结果携带图片等多模态媒体')}
+    ${CAUSE_HINTS.map(([cause, hint]) => renderCauseSpan(MISS_CAUSE_LABEL[cause], counts[cause], hint)).join('')}
     ${driftSpan}
   </div>`;
 
@@ -92,14 +96,8 @@ export function renderTurnStrip(
   recentTurns: readonly TurnMetric[],
   missAttribution?: CacheMissAttributionSummary,
 ): string {
-  const paddedSlots: (TurnMetric | null)[] = [];
   const missing = Math.max(0, 15 - recentTurns.length);
-  for (let i = 0; i < missing; i++) {
-    paddedSlots.push(null);
-  }
-  for (const turn of recentTurns) {
-    paddedSlots.push(turn);
-  }
+  const paddedSlots: (TurnMetric | null)[] = [...Array<null>(missing).fill(null), ...recentTurns];
 
   const cellsHtml = paddedSlots
     .map((turn) => {

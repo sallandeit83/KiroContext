@@ -8,14 +8,13 @@ import type {
 import type { AgyDartStatusSnapshot } from '../../domain/ports/McpConfigPort';
 import type { AutoRetryState } from '../../domain/services/AutoRetryPolicy';
 import type { KeepaliveState } from '../../domain/services/KeepalivePolicy';
-import type { TtlConfidence, TtlHealthStatus, TtlSource } from '../../domain/value-objects/TtlWindow';
+import type { TtlSource } from '../../domain/value-objects/TtlWindow';
 
 export interface SessionOptionItem {
   readonly id: string;
   readonly shortId: string;
   readonly title: string;
   readonly modelDisplay: string;
-  readonly lastModifiedAt: string;
 }
 
 export interface SidebarViewModel {
@@ -26,17 +25,12 @@ export interface SidebarViewModel {
     readonly id: string;
     readonly shortId: string;
     readonly title: string;
-    readonly modelId: string;
     readonly modelDisplay: string;
-    readonly status: string;
   };
   readonly ttl?: {
     readonly ttlSec: number;
-    readonly remainingSec: number;
     readonly lastLlmAtMs: number | null;
     readonly source: TtlSource;
-    readonly confidence: TtlConfidence;
-    readonly health: TtlHealthStatus;
     readonly lowerBoundSec?: number;
     readonly upperBoundSec?: number;
     readonly activityPhase?: LlmActivityPhase;
@@ -65,7 +59,6 @@ export interface SidebarViewModel {
     readonly coldMaxChars: number;
   };
   readonly mcpStatus: AgyDartStatusSnapshot;
-  readonly updatedAtMs: number;
 }
 
 export type HostToWebviewMessage =
@@ -77,7 +70,6 @@ export type HostToWebviewMessage =
   | {
       readonly type: 'handoffPreview';
       readonly payload: {
-        readonly mode: 'warm' | 'cold';
         readonly prompt: string;
         readonly charCount: number;
       };
@@ -91,13 +83,9 @@ export type WebviewToHostMessage =
   | { readonly type: 'toggleKeepalive'; readonly enabled: boolean }
   | { readonly type: 'toggleExpiryAlert'; readonly enabled: boolean }
   | { readonly type: 'updateKeepaliveConfig'; readonly leadSec?: number; readonly maxCount?: number }
-  | { readonly type: 'resetKeepalive' }
-  | { readonly type: 'copyKeepalivePrompt' }
   | { readonly type: 'toggleAutoRetry'; readonly enabled: boolean }
   | { readonly type: 'updateAutoRetryConfig'; readonly maxRetries?: number; readonly delaySec?: number }
   | { readonly type: 'cancelAutoRetryPending' }
-  | { readonly type: 'resetAutoRetry' }
-  | { readonly type: 'sendContinueNow' }
   | { readonly type: 'copyWarmHandoff'; readonly outputPath?: string }
   | { readonly type: 'copyColdHandoff' }
   | { readonly type: 'requestColdPreview' }

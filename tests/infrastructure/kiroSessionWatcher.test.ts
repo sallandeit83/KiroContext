@@ -94,4 +94,66 @@ describe('KiroSessionWatcher', () => {
 
     watcher.dispose();
   });
+
+  it('does not double-advance the offset when two reads overlap', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kiro-watcher-race-'));
+    tempDirs.push(dir);
+    const filePath = join(dir, 'messages.jsonl');
+    const line = (text: string) =>
+      `${JSON.stringify({ timestamp: '2026-12-01T10:00:00.000Z', payload: { type: 'user', content: text } })}\n`;
+    writeFileSync(filePath, line('m1') + line('m2'), 'utf8');
+    const watcher = new KiroSessionWatcher();
+    watcher.attach(filePath);
+
+    const [a, b] = await Promise.all([watcher.readIncremental(), watcher.readIncremental()]);
+    appendFileSync(filePath, line('m3') + line('m4') + line('m5'), 'utf8');
+    const next = await watcher.readIncremental();
+
+    expect([...a.events, ...b.events]).toHaveLength(2);
+    expect(next.events.map((e) => (e.type === 'user' ? e.content : ''))).toEqual(['m3', 'm4', 'm5']);
+    watcher.dispose();
+  });
+
+  it('discards an in-flight read when another file is attached before it finishes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kiro-watcher-switch-'));
+    tempDirs.push(dir);
+    const line = (text: string) =>
+      `${JSON.stringify({ timestamp: '2026-12-01T10:00:00.000Z', payload: { type: 'user', content: text } })}\n`;
+    const oldPath = join(dir, 'old.jsonl');
+    const newPath = join(dir, 'new.jsonl');
+    writeFileSync(oldPath, line('old-1') + line('old-2') + line('old-3'), 'utf8');
+    writeFileSync(newPath, line('new-1'), 'utf8');
+    const watcher = new KiroSessionWatcher();
+    watcher.attach(oldPath);
+
+    const stale = watcher.readIncremental();
+    watcher.attach(newPath);
+    const fresh = await watcher.readIncremental();
+
+    expect((await stale).events).toHaveLength(0);
+    expect(fresh.events.map((e) => (e.type === 'user' ? e.content : ''))).toEqual(['new-1']);
+    watcher.dispose();
+  });
+  it('polls for unread content when file events are unavailable, and stays quiet otherwise', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kiro-watcher-poll-'));
+    tempDirs.push(dir);
+    const filePath = join(dir, 'messages.jsonl');
+    const watcher = new KiroSessionWatcher();
+    watcher.attach(filePath);
+    let signals = 0;
+    // The file does not exist yet, so no file watcher can be registered
+    watcher.startWatching(() => (signals += 1), 20, 40);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(signals).toBe(0);
+
+    writeFileSync(filePath, '{"payload":{"type":"user","content":"late"}}\n', 'utf8');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(signals).toBeGreaterThan(0);
+
+    await watcher.readIncremental();
+    const afterRead = signals;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(signals).toBeLessThanOrEqual(afterRead + 1);
+    watcher.dispose();
+  });
 });

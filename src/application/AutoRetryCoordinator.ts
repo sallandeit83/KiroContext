@@ -3,13 +3,15 @@ import type {
   KeepaliveSendResult,
   KeepaliveTransportPort,
 } from '../domain/ports/KeepaliveTransportPort';
-import type {
-  AutoRetryConfig,
-  AutoRetryObserveResult,
-  AutoRetryPolicy,
-  AutoRetryState,
+import {
+  IDLE_OBSERVATION,
+  type AutoRetryConfig,
+  type AutoRetryObserveResult,
+  type AutoRetryPolicy,
+  type AutoRetryState,
 } from '../domain/services/AutoRetryPolicy';
 import type { SessionInterruptionState } from '../domain/services/InterruptionDetector';
+import { AutoSendChannel, type EnableResult } from './AutoSendChannel';
 
 export interface AutoRetrySnapshot extends AutoRetryState {
   readonly autoSendSupported: boolean;
@@ -29,39 +31,28 @@ export interface AutoRetryTickResult {
   readonly attemptNumber?: number;
   readonly circuitJustTripped: boolean;
   readonly hardLimitTripped: boolean;
-  readonly consecutiveLimitReached: boolean;
 }
 
-export interface SetAutoRetryEnabledResult {
-  readonly ok: boolean;
-  readonly reason?: string;
-}
+const IDLE_TICK: AutoRetryTickResult = {
+  triggered: false,
+  circuitJustTripped: false,
+  hardLimitTripped: false,
+};
 
 export class AutoRetryCoordinator {
-  private activeAutoTransport: KeepaliveTransportPort | null = null;
+  private readonly channel: AutoSendChannel;
   private busy = false;
 
   constructor(
     private readonly policy: AutoRetryPolicy,
-    private readonly autoTransports: readonly KeepaliveTransportPort[],
-  ) {}
+    autoTransports: readonly KeepaliveTransportPort[],
+  ) {
+    this.channel = new AutoSendChannel(autoTransports);
+  }
 
   async probeTransport(): Promise<boolean> {
-    this.activeAutoTransport = null;
-    for (const transport of this.autoTransports) {
-      if (!transport.supportsAutoSend) {
-        continue;
-      }
-      try {
-        if (await transport.isAvailable()) {
-          this.activeAutoTransport = transport;
-          break;
-        }
-      } catch {
-        // Probe failure skips to next candidate
-      }
-    }
-    return this.activeAutoTransport !== null;
+    await this.channel.probe();
+    return this.channel.active !== null;
   }
 
   get isSending(): boolean {
@@ -72,20 +63,13 @@ export class AutoRetryCoordinator {
     this.policy.onSessionAttached(newSessionId, currentEventCount);
   }
 
-  setEnabled(enabled: boolean, currentEventCount?: number): SetAutoRetryEnabledResult {
+  setEnabled(enabled: boolean, currentEventCount?: number): EnableResult {
     if (!enabled) {
       this.policy.setEnabled(false);
       return { ok: true };
     }
-    if (!this.activeAutoTransport) {
+    if (!this.channel.active) {
       return { ok: false, reason: '当前环境未检测到可用的自动发送通道' };
-    }
-    const state = this.policy.getState();
-    if (state.circuitTripped) {
-      return { ok: false, reason: state.tripReason ?? '异常重试断路器已熔断，请先重置' };
-    }
-    if (state.consecutiveRetries >= state.maxRetries) {
-      return { ok: false, reason: '连续重试次数已达上限，请先重置' };
     }
     this.policy.setEnabled(true, currentEventCount);
     return { ok: true };
@@ -99,27 +83,13 @@ export class AutoRetryCoordinator {
     return this.policy.cancelPending();
   }
 
-  reset(currentEventCount?: number): void {
-    this.policy.reset(currentEventCount);
-  }
-
   observeState(state: SessionInterruptionState, nowMs: number): AutoRetryObserveResult {
-    if (!this.activeAutoTransport) {
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: null,
-      };
-    }
-    return this.policy.observe(state, nowMs);
+    return this.channel.active ? this.policy.observe(state, nowMs) : IDLE_OBSERVATION;
   }
 
   getSnapshot(): AutoRetrySnapshot {
     const state = this.policy.getState();
-    const autoSendSupported = this.activeAutoTransport !== null;
+    const autoSendSupported = this.channel.active !== null;
     return {
       ...state,
       enabled: autoSendSupported ? state.enabled : false,
@@ -127,147 +97,41 @@ export class AutoRetryCoordinator {
     };
   }
 
-  async sendContinueNow(sessionId: string, promptText: string): Promise<KeepaliveSendResult> {
-    if (this.busy) {
-      return {
-        ok: false,
-        mode: this.activeAutoTransport?.mode ?? 'alert-fallback',
-        message: '正在发送继续指令，请稍候',
-      };
-    }
-    const currentState = this.policy.getState();
-    if (currentState.pendingRetry) {
-      this.policy.markHandled(currentState.pendingRetry.interruptionId);
-    } else if (currentState.activeInterruption) {
-      this.policy.markHandled(currentState.activeInterruption.id);
-    }
-
-    this.busy = true;
-    try {
-      return await this.sendViaAutoChain(sessionId, promptText);
-    } finally {
-      this.busy = false;
-    }
-  }
-
   async tick(input: AutoRetryTickInput): Promise<AutoRetryTickResult> {
-    if (this.busy) {
-      return {
-        triggered: false,
-        circuitJustTripped: false,
-        hardLimitTripped: false,
-        consecutiveLimitReached: false,
-      };
+    if (
+      this.busy ||
+      input.livePhase !== 'idle' ||
+      input.sessionStatus === 'waiting_on_user' ||
+      !this.channel.active
+    ) {
+      return IDLE_TICK;
     }
 
-    if (input.livePhase !== 'idle' || input.sessionStatus === 'waiting_on_user') {
-      return {
-        triggered: false,
-        circuitJustTripped: false,
-        hardLimitTripped: false,
-        consecutiveLimitReached: false,
-      };
+    const { shouldTrigger, plan } = this.policy.evaluateDue(input.nowMs);
+    if (!shouldTrigger || !plan) {
+      return IDLE_TICK;
     }
 
-    if (!this.activeAutoTransport) {
-      return {
-        triggered: false,
-        circuitJustTripped: false,
-        hardLimitTripped: false,
-        consecutiveLimitReached: false,
-      };
-    }
-
-    const decision = this.policy.evaluateDue(input.nowMs);
-    if (!decision.shouldTrigger || !decision.plan) {
-      return {
-        triggered: false,
-        circuitJustTripped: false,
-        hardLimitTripped: false,
-        consecutiveLimitReached: false,
-      };
-    }
-
-    const plan = decision.plan;
     this.busy = true;
     try {
-      const sendResult = await this.sendViaAutoChain(input.sessionId, input.promptText);
+      const sendResult = await this.channel.send(
+        input.sessionId,
+        input.promptText,
+        '未检测到可用的自动发送通道',
+      );
+      const attempt = { triggered: true, sendResult, attemptNumber: plan.attemptNumber };
       if (sendResult.ok) {
         const outcome = this.policy.recordSendSuccess(plan.interruptionId);
         return {
-          triggered: true,
-          sendResult,
-          attemptNumber: plan.attemptNumber,
+          ...attempt,
           circuitJustTripped: outcome.hardLimitTripped,
           hardLimitTripped: outcome.hardLimitTripped,
-          consecutiveLimitReached: outcome.consecutiveLimitReached,
         };
       }
-
-      const failOutcome = this.policy.recordSendFailure(plan.interruptionId, sendResult.message);
-      return {
-        triggered: true,
-        sendResult,
-        attemptNumber: plan.attemptNumber,
-        circuitJustTripped: failOutcome.circuitJustTripped,
-        hardLimitTripped: false,
-        consecutiveLimitReached: false,
-      };
+      const { circuitJustTripped } = this.policy.recordSendFailure(plan.interruptionId, sendResult.message);
+      return { ...attempt, circuitJustTripped, hardLimitTripped: false };
     } finally {
       this.busy = false;
     }
-  }
-
-  private async sendViaAutoChain(
-    sessionId: string,
-    promptText: string,
-  ): Promise<KeepaliveSendResult> {
-    let firstFailure: KeepaliveSendResult | null = null;
-
-    for (const transport of this.autoTransports) {
-      if (!transport.supportsAutoSend) {
-        continue;
-      }
-      let available = false;
-      try {
-        available = await transport.isAvailable();
-      } catch {
-        available = false;
-      }
-      if (!available) {
-        continue;
-      }
-
-      try {
-        const res = await transport.send(sessionId, promptText);
-        if (res.ok) {
-          this.activeAutoTransport = transport;
-          return res;
-        }
-        if (!firstFailure) {
-          firstFailure = res;
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (!firstFailure) {
-          firstFailure = {
-            ok: false,
-            mode: transport.mode,
-            message,
-          };
-        }
-      }
-    }
-
-    if (firstFailure) {
-      return firstFailure;
-    }
-
-    this.activeAutoTransport = null;
-    return {
-      ok: false,
-      mode: 'alert-fallback',
-      message: '未检测到可用的自动发送通道',
-    };
   }
 }

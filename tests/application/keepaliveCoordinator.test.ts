@@ -225,4 +225,47 @@ describe('KeepaliveCoordinator', () => {
     expect(afterSwitch.circuitTripped).toBe(false);
     expect(afterSwitch.triggeredCount).toBe(0);
   });
-});
+
+  it('allows re-checking the switch after the max count pauses keepalive, restarting the count', async () => {
+    const ide = createMockTransport({ mode: 'ide-command', label: 'IDE', available: true });
+    const alert = createMockTransport({ mode: 'alert-fallback', label: '弹窗', supportsAutoSend: false });
+    const coordinator = new KeepaliveCoordinator(
+      new KeepalivePolicy({ maxCount: 1, leadSec: 40 }),
+      [ide],
+      alert,
+    );
+    await coordinator.probeTransport();
+    coordinator.onSessionChanged('sess_re');
+    coordinator.setAutoEnabled(true);
+    await coordinator.tick({ sessionId: 'sess_re', remainingTtlSec: 30, lastLlmAtMs: 1000, promptText: 'OK' });
+    expect(coordinator.getSnapshot().enabled).toBe(false);
+
+    const res = coordinator.setAutoEnabled(true);
+
+    expect(res.ok).toBe(true);
+    expect(coordinator.getSnapshot().enabled).toBe(true);
+    expect(coordinator.getSnapshot().triggeredCount).toBe(0);
+  });
+
+  it('keeps sending auto keepalive while the expiry alert popup is still unanswered', async () => {
+    const ide = createMockTransport({ mode: 'ide-command', label: 'IDE', available: true });
+    const alert = createMockTransport({ mode: 'alert-fallback', label: '弹窗', supportsAutoSend: false });
+    alert.sendMock.mockImplementation(() => new Promise(() => {}));
+    const coordinator = new KeepaliveCoordinator(
+      new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
+      [ide],
+      alert,
+    );
+    await coordinator.probeTransport();
+    coordinator.onSessionChanged('sess_popup');
+    coordinator.setAutoEnabled(true);
+    coordinator.setExpiryAlertEnabled(true);
+
+    for (const anchor of [1000, 1000, 2000]) {
+      void coordinator.tick({ sessionId: 'sess_popup', remainingTtlSec: 30, lastLlmAtMs: anchor, promptText: 'OK' });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(ide.sendMock).toHaveBeenCalledTimes(2);
+    expect(alert.sendMock).toHaveBeenCalledTimes(2);
+  });});

@@ -38,7 +38,6 @@ export interface AutoRetryObserveResult {
   readonly scheduledNow: boolean;
   readonly circuitJustTripped: boolean;
   readonly limitReachedNow: boolean;
-  readonly cancelledByActivity: boolean;
   readonly tripReason: string | null;
   readonly pauseReason: string | null;
 }
@@ -53,6 +52,14 @@ export interface AutoRetryDueDecision {
     | 'waiting_delay';
   readonly plan?: PendingRetryPlan;
 }
+
+export const IDLE_OBSERVATION: AutoRetryObserveResult = {
+  scheduledNow: false,
+  circuitJustTripped: false,
+  limitReachedNow: false,
+  tripReason: null,
+  pauseReason: null,
+};
 
 const MIN_THROTTLE_DELAY_SEC = 15;
 const MAX_BACKOFF_DELAY_SEC = 60;
@@ -126,11 +133,7 @@ export class AutoRetryPolicy {
     this.sessionId = newSessionId;
     this.armedEventIndex = Math.max(0, currentEventCount);
     this.enabled = newSessionId !== null ? this.defaultEnabled : false;
-    this.consecutiveRetries = 0;
-    this.totalSessionRetries = 0;
-    this.consecutiveTransportFailures = 0;
-    this.circuitTripped = false;
-    this.tripReason = null;
+    this.clearFailures();
     this.pauseReason = null;
     this.pendingRetry = null;
     this.activeInterruption = null;
@@ -152,11 +155,7 @@ export class AutoRetryPolicy {
       this.consecutiveRetries >= this.maxRetries ||
       this.totalSessionRetries >= this.sessionHardLimit
     ) {
-      this.consecutiveRetries = 0;
-      this.totalSessionRetries = 0;
-      this.consecutiveTransportFailures = 0;
-      this.circuitTripped = false;
-      this.tripReason = null;
+      this.clearFailures();
     }
     if (currentEventCount !== undefined) {
       this.armedEventIndex = Math.max(this.armedEventIndex, Math.max(0, currentEventCount));
@@ -166,21 +165,12 @@ export class AutoRetryPolicy {
     return true;
   }
 
-  reset(currentEventCount?: number): void {
-    this.manuallyDisabled = false;
+  private clearFailures(): void {
     this.consecutiveRetries = 0;
     this.totalSessionRetries = 0;
     this.consecutiveTransportFailures = 0;
     this.circuitTripped = false;
     this.tripReason = null;
-    this.pauseReason = null;
-    this.pendingRetry = null;
-    if (currentEventCount !== undefined) {
-      this.armedEventIndex = Math.max(0, currentEventCount);
-    }
-    if (this.sessionId !== null) {
-      this.enabled = this.defaultEnabled;
-    }
   }
 
   cancelPending(): boolean {
@@ -190,15 +180,6 @@ export class AutoRetryPolicy {
     this.handledInterruptionIds.add(this.pendingRetry.interruptionId);
     this.pendingRetry = null;
     return true;
-  }
-
-  markHandled(interruptionId: string): void {
-    if (interruptionId) {
-      this.handledInterruptionIds.add(interruptionId);
-    }
-    if (this.pendingRetry?.interruptionId === interruptionId) {
-      this.pendingRetry = null;
-    }
   }
 
   observe(state: SessionInterruptionState, nowMs: number): AutoRetryObserveResult {
@@ -228,73 +209,27 @@ export class AutoRetryPolicy {
 
     // Cancel pending retry if agent resumed, user intervened, or awaiting tool approval
     if (state.inTurn || state.hasPendingInteraction || !state.activeInterruption) {
-      const cancelledByActivity = this.pendingRetry !== null;
       this.pendingRetry = null;
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity,
-        tripReason: null,
-        pauseReason: null,
-      };
+      return IDLE_OBSERVATION;
     }
 
     const interruption = state.activeInterruption;
 
     // Watermark protection: never auto-act on historical errors predating arm time
-    if (interruption.eventIndex < this.armedEventIndex) {
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: null,
-      };
-    }
-
-    if (this.handledInterruptionIds.has(interruption.id)) {
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: null,
-      };
-    }
-
-    if (this.pendingRetry?.interruptionId === interruption.id) {
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: null,
-      };
-    }
-
-    if (this.manuallyDisabled) {
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: null,
-      };
+    if (
+      interruption.eventIndex < this.armedEventIndex ||
+      this.handledInterruptionIds.has(interruption.id) ||
+      this.pendingRetry?.interruptionId === interruption.id ||
+      this.manuallyDisabled
+    ) {
+      return IDLE_OBSERVATION;
     }
 
     // Auto-reset on the next NEW interruption in the same session when previously
     // auto-paused by retry limit or tripped by an earlier circuit break
+    // 自动继续有意不设总上限：下一次新中断会清零计数重新开始
     if (!this.enabled || this.circuitTripped) {
-      this.consecutiveRetries = 0;
-      this.totalSessionRetries = 0;
-      this.consecutiveTransportFailures = 0;
-      this.circuitTripped = false;
-      this.tripReason = null;
+      this.clearFailures();
       this.pauseReason = null;
       this.enabled = true;
     }
@@ -306,14 +241,7 @@ export class AutoRetryPolicy {
       this.enabled = false;
       this.pendingRetry = null;
       this.tripReason = `检测到不可重试错误（${interruption.label}），自动继续已熔断停用`;
-      return {
-        scheduledNow: false,
-        circuitJustTripped: true,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: this.tripReason,
-        pauseReason: null,
-      };
+      return { ...IDLE_OBSERVATION, circuitJustTripped: true, tripReason: this.tripReason };
     }
 
     // Consecutive retry limit reached -> auto-pause and alert user
@@ -322,14 +250,7 @@ export class AutoRetryPolicy {
       this.enabled = false;
       this.pendingRetry = null;
       this.pauseReason = `连续重试已达上限（${this.maxRetries} 次）仍发生异常，已自动暂停`;
-      return {
-        scheduledNow: false,
-        circuitJustTripped: false,
-        limitReachedNow: true,
-        cancelledByActivity: false,
-        tripReason: null,
-        pauseReason: this.pauseReason,
-      };
+      return { ...IDLE_OBSERVATION, limitReachedNow: true, pauseReason: this.pauseReason };
     }
 
     // Session hard limit reached -> circuit trip
@@ -339,14 +260,7 @@ export class AutoRetryPolicy {
       this.enabled = false;
       this.pendingRetry = null;
       this.tripReason = `本会话累计自动重试已达安全上限（${this.sessionHardLimit} 次），已熔断停用`;
-      return {
-        scheduledNow: false,
-        circuitJustTripped: true,
-        limitReachedNow: false,
-        cancelledByActivity: false,
-        tripReason: this.tripReason,
-        pauseReason: null,
-      };
+      return { ...IDLE_OBSERVATION, circuitJustTripped: true, tripReason: this.tripReason };
     }
 
     const baseDelay =
@@ -368,14 +282,7 @@ export class AutoRetryPolicy {
       attemptNumber: this.consecutiveRetries + 1,
     };
 
-    return {
-      scheduledNow: true,
-      circuitJustTripped: false,
-      limitReachedNow: false,
-      cancelledByActivity: false,
-      tripReason: null,
-      pauseReason: null,
-    };
+    return { ...IDLE_OBSERVATION, scheduledNow: true };
   }
 
   evaluateDue(nowMs: number): AutoRetryDueDecision {
@@ -394,10 +301,7 @@ export class AutoRetryPolicy {
     return { shouldTrigger: true, reason: 'trigger', plan: this.pendingRetry };
   }
 
-  recordSendSuccess(interruptionId: string): {
-    readonly hardLimitTripped: boolean;
-    readonly consecutiveLimitReached: boolean;
-  } {
+  recordSendSuccess(interruptionId: string): { readonly hardLimitTripped: boolean } {
     this.handledInterruptionIds.add(interruptionId);
     this.pendingRetry = null;
     this.consecutiveRetries += 1;
@@ -408,13 +312,10 @@ export class AutoRetryPolicy {
       this.circuitTripped = true;
       this.enabled = false;
       this.tripReason = `本会话累计自动重试已达安全上限（${this.sessionHardLimit} 次），已熔断停用`;
-      return { hardLimitTripped: true, consecutiveLimitReached: false };
+      return { hardLimitTripped: true };
     }
 
-    return {
-      hardLimitTripped: false,
-      consecutiveLimitReached: this.consecutiveRetries >= this.maxRetries,
-    };
+    return { hardLimitTripped: false };
   }
 
   recordSendFailure(interruptionId: string, reason: string): { readonly circuitJustTripped: boolean } {

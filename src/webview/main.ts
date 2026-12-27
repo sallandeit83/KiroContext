@@ -1,4 +1,5 @@
 import { resolveLiveActivityPhase } from '../domain/models/TurnMetric';
+import { remainingTtlSec } from '../domain/value-objects/TtlWindow';
 import type {
   HostToWebviewMessage,
   SidebarViewModel,
@@ -35,14 +36,6 @@ let handoffUi: HandoffUiState = {
   previewPrompt: '',
   previewCharCount: 0,
 };
-
-function computeLiveRemainingSec(vm: SidebarViewModel): number {
-  if (!vm.ttl || vm.ttl.lastLlmAtMs === null) {
-    return 0;
-  }
-  const elapsedSec = Math.max(0, (Date.now() - vm.ttl.lastLlmAtMs) / 1000);
-  return Math.max(0, Math.round(vm.ttl.ttlSec - elapsedSec));
-}
 
 function renderTopBar(vm: SidebarViewModel): string {
   const optionsHtml = [
@@ -85,7 +78,7 @@ function buildEffectiveVm(vm: SidebarViewModel, nowMs: number): {
   liveRemainingSec: number;
   primaryMode: 'warm' | 'cold';
 } {
-  const liveRemainingSec = computeLiveRemainingSec(vm);
+  const liveRemainingSec = vm.ttl ? remainingTtlSec(vm.ttl.ttlSec, vm.ttl.lastLlmAtMs, Date.now()) : 0;
   const liveActivityPhase = vm.ttl
     ? resolveLiveActivityPhase(vm.ttl.activityPhase, vm.ttl.lastActivityAtMs, nowMs)
     : 'idle';
@@ -131,7 +124,6 @@ function render(): void {
        </section>`,
       renderMcpBar(vm.mcpStatus),
     ].join('');
-    bindEvents();
     return;
   }
 
@@ -151,92 +143,63 @@ function render(): void {
     renderMcpBar(effectiveVm.mcpStatus),
   ].join('');
 
-  bindEvents();
   restoreScrollPositions(rootEl, savedScroll);
 }
 
-function bindEvents(): void {
-  document.getElementById('kc-refresh')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'refresh' });
-  });
-
-  document.getElementById('kc-copy-session-id')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'copySessionId' });
-  });
-
-  document.getElementById('kc-session-select')?.addEventListener('change', (e) => {
-    const select = e.currentTarget as HTMLSelectElement;
-    handoffUi = { ...handoffUi, previewOpen: false, previewPrompt: '', previewCharCount: 0 };
-    vscodeApi.postMessage({ type: 'selectSession', sessionId: select.value });
-  });
-
-  document.getElementById('kc-ka-toggle')?.addEventListener('change', (e) => {
-    const checkbox = e.currentTarget as HTMLInputElement;
-    vscodeApi.postMessage({ type: 'toggleKeepalive', enabled: checkbox.checked });
-  });
-
-  document.getElementById('kc-alert-toggle')?.addEventListener('change', (e) => {
-    const checkbox = e.currentTarget as HTMLInputElement;
-    vscodeApi.postMessage({ type: 'toggleExpiryAlert', enabled: checkbox.checked });
-  });
-
-  document.getElementById('kc-ka-lead')?.addEventListener('change', (e) => {
-    const select = e.currentTarget as HTMLSelectElement;
-    vscodeApi.postMessage({ type: 'updateKeepaliveConfig', leadSec: Number(select.value) });
-  });
-
-  document.getElementById('kc-ka-max')?.addEventListener('change', (e) => {
-    const select = e.currentTarget as HTMLSelectElement;
-    vscodeApi.postMessage({ type: 'updateKeepaliveConfig', maxCount: Number(select.value) });
-  });
-
-  document.getElementById('kc-ar-toggle')?.addEventListener('change', (e) => {
-    const checkbox = e.currentTarget as HTMLInputElement;
-    vscodeApi.postMessage({ type: 'toggleAutoRetry', enabled: checkbox.checked });
-  });
-
-  document.getElementById('kc-ar-max')?.addEventListener('change', (e) => {
-    const select = e.currentTarget as HTMLSelectElement;
-    vscodeApi.postMessage({ type: 'updateAutoRetryConfig', maxRetries: Number(select.value) });
-  });
-
-  document.getElementById('kc-ar-cancel')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'cancelAutoRetryPending' });
-  });
-
-  document.getElementById('kc-warm-path')?.addEventListener('input', (e) => {
-    const input = e.currentTarget as HTMLInputElement;
-    handoffUi = { ...handoffUi, warmOutputPath: input.value };
-  });
-
-  document.getElementById('kc-copy-warm')?.addEventListener('click', () => {
+/** Buttons and form controls by element id. Delegated from the root, so re-rendering needs no rebinding. */
+const clickHandlers: Record<string, () => void> = {
+  'kc-refresh': () => vscodeApi.postMessage({ type: 'refresh' }),
+  'kc-copy-session-id': () => vscodeApi.postMessage({ type: 'copySessionId' }),
+  'kc-ar-cancel': () => vscodeApi.postMessage({ type: 'cancelAutoRetryPending' }),
+  'kc-copy-warm': () =>
     vscodeApi.postMessage({
       type: 'copyWarmHandoff',
       outputPath: handoffUi.warmOutputPath.trim() || undefined,
-    });
-  });
-
-  document.getElementById('kc-copy-cold')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'copyColdHandoff' });
-  });
-
-  document.getElementById('kc-toggle-preview')?.addEventListener('click', () => {
-    const nextOpen = !handoffUi.previewOpen;
-    handoffUi = { ...handoffUi, previewOpen: nextOpen };
-    if (nextOpen) {
+    }),
+  'kc-copy-cold': () => vscodeApi.postMessage({ type: 'copyColdHandoff' }),
+  'kc-toggle-preview': () => {
+    const previewOpen = !handoffUi.previewOpen;
+    handoffUi = { ...handoffUi, previewOpen };
+    if (previewOpen) {
       vscodeApi.postMessage({ type: 'requestColdPreview' });
     }
     render();
-  });
+  },
+  'kc-mcp-configure': () => vscodeApi.postMessage({ type: 'configureMcp' }),
+  'kc-mcp-steering': () => vscodeApi.postMessage({ type: 'openSteering' }),
+};
 
-  document.getElementById('kc-mcp-configure')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'configureMcp' });
-  });
+const changeHandlers: Record<string, (control: HTMLInputElement) => void> = {
+  'kc-session-select': ({ value }) => {
+    handoffUi = { ...handoffUi, previewOpen: false, previewPrompt: '', previewCharCount: 0 };
+    vscodeApi.postMessage({ type: 'selectSession', sessionId: value });
+  },
+  'kc-ka-toggle': ({ checked }) => vscodeApi.postMessage({ type: 'toggleKeepalive', enabled: checked }),
+  'kc-alert-toggle': ({ checked }) => vscodeApi.postMessage({ type: 'toggleExpiryAlert', enabled: checked }),
+  'kc-ka-lead': ({ value }) => vscodeApi.postMessage({ type: 'updateKeepaliveConfig', leadSec: Number(value) }),
+  'kc-ka-max': ({ value }) => vscodeApi.postMessage({ type: 'updateKeepaliveConfig', maxCount: Number(value) }),
+  'kc-ar-toggle': ({ checked }) => vscodeApi.postMessage({ type: 'toggleAutoRetry', enabled: checked }),
+  'kc-ar-max': ({ value }) => vscodeApi.postMessage({ type: 'updateAutoRetryConfig', maxRetries: Number(value) }),
+};
 
-  document.getElementById('kc-mcp-steering')?.addEventListener('click', () => {
-    vscodeApi.postMessage({ type: 'openSteering' });
-  });
-}
+rootEl.addEventListener('click', (e) => {
+  const button = (e.target as Element).closest('button');
+  if (button) {
+    clickHandlers[button.id]?.();
+  }
+});
+
+rootEl.addEventListener('change', (e) => {
+  const control = e.target as HTMLInputElement;
+  changeHandlers[control.id]?.(control);
+});
+
+rootEl.addEventListener('input', (e) => {
+  const input = e.target as HTMLInputElement;
+  if (input.id === 'kc-warm-path') {
+    handoffUi = { ...handoffUi, warmOutputPath: input.value };
+  }
+});
 
 function showToast(level: 'info' | 'warn' | 'error', text: string): void {
   toastState = { level, text };

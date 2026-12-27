@@ -162,7 +162,7 @@ describe('Bundled MCP servers end-to-end stdio smoke', () => {
           name: 'read_slices',
           arguments: {
             cwd: REPO_ROOT,
-            symbols: ['src/infrastructure/mcp/ToolSavingsAggregator.ts::parseHumanBytes'],
+            symbols: ['src/domain/services/ToolSavingsAggregator.ts::parseHumanBytes'],
           },
         },
       },

@@ -1,13 +1,6 @@
+import { getFiniteNumber, getOwn, isRecord } from '../../domain/jsonGuards';
 import type { ParsedSessionEvent, SteeringDocStats } from '../../domain/models/SessionSnapshot';
 import { countCjkChars } from '../../domain/services/TokenEstimator';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
-}
 
 function asString(value: unknown): string {
   if (typeof value === 'string') {
@@ -23,8 +16,31 @@ function asString(value: unknown): string {
   }
 }
 
-function asFiniteNumber(value: unknown, fallback = 0): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+function text(obj: Record<string, unknown>, key: string): string {
+  return asString(getOwn(obj, key));
+}
+
+/** Trimmed text, or undefined when blank. */
+function optionalText(obj: Record<string, unknown>, key: string): string | undefined {
+  return text(obj, key).trim() || undefined;
+}
+
+/** Like `optionalText`, but only for values that already are strings. */
+function nonBlank(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined;
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function decodeUriBasename(uriOrPath: string): string {
@@ -61,16 +77,9 @@ function extractSteeringDocs(rawDocs: unknown): SteeringDocStats[] {
     if (!isRecord(item)) {
       continue;
     }
-    const displayName =
-      asString(getOwn(item, 'displayName')) ||
-      asString(getOwn(item, 'name')) ||
-      undefined;
-    const id =
-      asString(getOwn(item, 'id')) ||
-      displayName ||
-      asString(getOwn(item, 'path')) ||
-      `doc-${i}`;
-    const content = asString(getOwn(item, 'content'));
+    const displayName = text(item, 'displayName') || text(item, 'name') || undefined;
+    const id = text(item, 'id') || displayName || text(item, 'path') || `doc-${i}`;
+    const content = text(item, 'content');
     docs.push({
       id,
       displayName,
@@ -99,93 +108,65 @@ const AGENT_NOTE_MODEL_RE = /The current model is\s+([^\n<]+)/i;
 const SESSION_CONTEXT_TAG_RE = /<session_context>[\s\S]*?<\/session_context>/i;
 
 function normalizeReasoningModelId(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') {
-    return undefined;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  return trimmed.replace(/^qdev::/i, '');
+  return nonBlank(raw)?.replace(/^qdev::/i, '');
 }
 
 function normalizeEffortLevel(raw: unknown): string | undefined {
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim().toLowerCase();
-    return trimmed || undefined;
-  }
-  if (isRecord(raw)) {
-    const candidate =
-      getOwn(raw, 'effortLevel') ??
+  const value = isRecord(raw)
+    ? (getOwn(raw, 'effortLevel') ??
       getOwn(raw, 'reasoningEffort') ??
       getOwn(raw, 'level') ??
-      getOwn(raw, 'value');
-    if (typeof candidate === 'string') {
-      const trimmed = candidate.trim().toLowerCase();
-      return trimmed || undefined;
-    }
-  }
-  return undefined;
+      getOwn(raw, 'value'))
+    : raw;
+  return nonBlank(value)?.toLowerCase();
+}
+
+function kiroMetaOf(payload: Record<string, unknown>): Record<string, unknown> | null {
+  const meta = getOwn(payload, '_meta');
+  const kiro = isRecord(meta) ? getOwn(meta, 'kiro') : undefined;
+  return isRecord(kiro) ? kiro : null;
+}
+
+function effortLevelOf(source: Record<string, unknown>): string | undefined {
+  return normalizeEffortLevel(getOwn(source, 'effortLevel') ?? getOwn(source, 'reasoningEffort'));
 }
 
 function extractPayloadEffortLevel(payload: Record<string, unknown>): string | undefined {
-  const direct = normalizeEffortLevel(
-    getOwn(payload, 'effortLevel') ?? getOwn(payload, 'reasoningEffort'),
-  );
-  if (direct) {
-    return direct;
+  const kiro = kiroMetaOf(payload);
+  return effortLevelOf(payload) ?? (kiro ? effortLevelOf(kiro) : undefined);
+}
+
+function extractKiroMeta(payload: Record<string, unknown>): {
+  toolOrigin?: string;
+  serverName?: string;
+} {
+  const kiro = kiroMetaOf(payload);
+  if (!kiro) {
+    return {};
   }
-  const meta = getOwn(payload, '_meta');
-  if (!isRecord(meta)) {
-    return undefined;
-  }
-  const kiro = getOwn(meta, 'kiro');
-  if (!isRecord(kiro)) {
-    return undefined;
-  }
-  return normalizeEffortLevel(getOwn(kiro, 'effortLevel') ?? getOwn(kiro, 'reasoningEffort'));
+  const origin = getOwn(kiro, 'toolOrigin');
+  return {
+    toolOrigin: typeof origin === 'string' ? origin : undefined,
+    serverName: nonBlank(getOwn(kiro, 'serverName')),
+  };
+}
+
+function isNonEmptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0;
 }
 
 function hasToolResultImages(rawContent: string, payload: Record<string, unknown>): boolean {
-  const payloadImages = getOwn(payload, 'images');
-  if (Array.isArray(payloadImages) && payloadImages.length > 0) {
+  if (isNonEmptyArray(getOwn(payload, 'images'))) {
     return true;
   }
-  const trimmed = rawContent.trim();
-  if (!trimmed.startsWith('{') || !trimmed.includes('imageBase64Urls')) {
-    return false;
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (isRecord(parsed)) {
-      const urls = getOwn(parsed, 'imageBase64Urls');
-      if (Array.isArray(urls) && urls.length > 0) {
-        return true;
-      }
-    }
-  } catch {
-    // Ignore malformed JSON tool_result content
-  }
-  return false;
+  const parsed = rawContent.includes('imageBase64Urls') ? parseJsonRecord(rawContent) : null;
+  return parsed !== null && isNonEmptyArray(getOwn(parsed, 'imageBase64Urls'));
 }
 
 function unwrapMcpResponseText(rawContent: string): string {
-  const trimmed = rawContent.trim();
-  if (!trimmed.startsWith('{') || !trimmed.includes('"response"')) {
-    return rawContent;
-  }
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (isRecord(parsed)) {
-      const resp = getOwn(parsed, 'response');
-      if (typeof resp === 'string') {
-        return resp;
-      }
-    }
-  } catch {
-    // Fallback to raw content
-  }
-  return rawContent;
+  const parsed = rawContent.includes('"response"') ? parseJsonRecord(rawContent) : null;
+  const response = parsed ? getOwn(parsed, 'response') : undefined;
+  return typeof response === 'string' ? response : rawContent;
 }
 
 function extractResultSnippet(rawContent: string): string | undefined {
@@ -199,26 +180,14 @@ function extractResultSnippet(rawContent: string): string | undefined {
   if (unwrapped.length <= 4096) {
     return unwrapped;
   }
-  const trimmed = unwrapped.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (isRecord(parsed)) {
-        const compact: Record<string, unknown> = {};
-        let hasAny = false;
-        for (const key of COMPACT_STATS_KEYS) {
-          const val = getOwn(parsed, key);
-          if (val !== undefined) {
-            compact[key] = val;
-            hasAny = true;
-          }
-        }
-        if (hasAny) {
-          return JSON.stringify(compact);
-        }
-      }
-    } catch {
-      // Fall through to line-based snippet extraction
+  const parsed = parseJsonRecord(unwrapped);
+  if (parsed) {
+    const stats = COMPACT_STATS_KEYS.flatMap((key) => {
+      const value = getOwn(parsed, key);
+      return value === undefined ? [] : [[key, value] as const];
+    });
+    if (stats.length > 0) {
+      return JSON.stringify(Object.fromEntries(stats));
     }
   }
   const matchedLines = unwrapped
@@ -228,26 +197,6 @@ function extractResultSnippet(rawContent: string): string | undefined {
     return unwrapped.slice(0, 2048);
   }
   return matchedLines.join('\n').slice(0, 2048);
-}
-
-function extractKiroMeta(payload: Record<string, unknown>): {
-  toolOrigin?: string;
-  serverName?: string;
-} {
-  const meta = getOwn(payload, '_meta');
-  if (!isRecord(meta)) {
-    return {};
-  }
-  const kiro = getOwn(meta, 'kiro');
-  if (!isRecord(kiro)) {
-    return {};
-  }
-  const origin = getOwn(kiro, 'toolOrigin');
-  const srv = getOwn(kiro, 'serverName');
-  return {
-    ...(typeof origin === 'string' ? { toolOrigin: origin } : {}),
-    ...(typeof srv === 'string' && srv.trim() ? { serverName: srv.trim() } : {}),
-  };
 }
 
 function parseProxyToolId(args: unknown): { serverName: string; toolName: string } | null {
@@ -277,12 +226,10 @@ function extractEditedFilePath(toolName: string, args: unknown): string | undefi
     return undefined;
   }
   if (toolName === 'fs_write' || toolName === 'str_replace') {
-    const p = getOwn(args, 'path');
-    return typeof p === 'string' && p.trim() ? p.trim() : undefined;
+    return nonBlank(getOwn(args, 'path'));
   }
   if (toolName === 'delete_file') {
-    const p = getOwn(args, 'targetFile') ?? getOwn(args, 'path');
-    return typeof p === 'string' && p.trim() ? p.trim() : undefined;
+    return nonBlank(getOwn(args, 'targetFile') ?? getOwn(args, 'path'));
   }
   return undefined;
 }
@@ -301,27 +248,19 @@ function extractEditedFilePaths(toolName: string, args: unknown): readonly strin
     return undefined;
   }
   const edits = getOwn(effectiveArgs, 'edits');
-  if (!Array.isArray(edits) || edits.length === 0) {
+  if (!Array.isArray(edits)) {
     return undefined;
   }
-  const paths: string[] = [];
-  for (const item of edits) {
-    if (!isRecord(item)) {
-      continue;
-    }
-    const p = getOwn(item, 'path');
-    if (typeof p === 'string' && p.trim()) {
-      paths.push(p.trim());
-    }
-  }
+  const paths = edits.flatMap((item) => {
+    const path = isRecord(item) ? nonBlank(getOwn(item, 'path')) : undefined;
+    return path ? [path] : [];
+  });
   return paths.length > 0 ? paths : undefined;
 }
 
 export class MessagesJsonlParser {
   private pendingLineBuffer = '';
   public corruptLineCount = 0;
-
-  constructor(private readonly onCorruptLine?: (line: string, error: unknown) => void) {}
 
   reset(): void {
     this.pendingLineBuffer = '';
@@ -364,9 +303,8 @@ export class MessagesJsonlParser {
     let raw: unknown;
     try {
       raw = JSON.parse(line);
-    } catch (err) {
+    } catch {
       this.corruptLineCount += 1;
-      this.onCorruptLine?.(line, err);
       return null;
     }
 
@@ -384,260 +322,194 @@ export class MessagesJsonlParser {
       return { type: 'other', timestampMs, rawType: 'unknown' };
     }
 
-    const payloadType = asString(getOwn(payload, 'type'));
+    const payloadType = text(payload, 'type');
     switch (payloadType) {
       case 'session_start': {
-        const content = asString(getOwn(payload, 'content'));
-        const steeringDocs = extractSteeringDocs(getOwn(payload, 'steeringDocuments'));
+        const content = text(payload, 'content');
         return {
           type: 'session_start',
           timestampMs,
           contentChars: content.length,
           contentCjkChars: countCjkChars(content),
-          steeringDocs,
+          steeringDocs: extractSteeringDocs(getOwn(payload, 'steeringDocuments')),
         };
       }
-      case 'steering_inclusion': {
-        const docs = extractSteeringDocs(getOwn(payload, 'documents'));
+      case 'steering_inclusion':
         return {
           type: 'steering_inclusion',
           timestampMs,
-          docs,
+          docs: extractSteeringDocs(getOwn(payload, 'documents')),
         };
-      }
       case 'user': {
-        const content = asString(getOwn(payload, 'content'));
-        const docsRaw = getOwn(payload, 'documents');
-        const docsText = Array.isArray(docsRaw) && docsRaw.length > 0 ? asString(docsRaw) : '';
-        const imagesRaw = getOwn(payload, 'images');
-        const hasImages = Array.isArray(imagesRaw) && imagesRaw.length > 0;
-        const totalText = content + docsText;
+        const content = text(payload, 'content');
+        const docs = getOwn(payload, 'documents');
+        const totalText = content + (isNonEmptyArray(docs) ? asString(docs) : '');
         return {
           type: 'user',
           timestampMs,
           content,
           chars: totalText.length,
           cjkChars: countCjkChars(totalText),
-          ...(hasImages ? { hasImages: true } : {}),
+          hasImages: isNonEmptyArray(getOwn(payload, 'images')) || undefined,
         };
       }
       case 'assistant': {
-        const content = asString(getOwn(payload, 'content'));
-        const opRaw = getOwn(payload, 'operationType');
-        const operationType =
-          opRaw === 'Reasoning' ? 'Reasoning' : opRaw === 'Say' ? 'Say' : 'Other';
-        const reasoningModelId = normalizeReasoningModelId(getOwn(payload, 'reasoningModelId'));
-        const effortLevel = extractPayloadEffortLevel(payload);
+        const content = text(payload, 'content');
+        const operation = getOwn(payload, 'operationType');
         return {
           type: 'assistant',
           timestampMs,
-          operationType,
+          operationType: operation === 'Reasoning' || operation === 'Say' ? operation : 'Other',
           content,
           chars: content.length,
           cjkChars: countCjkChars(content),
-          ...(reasoningModelId ? { reasoningModelId } : {}),
-          ...(effortLevel ? { effortLevel } : {}),
+          reasoningModelId: normalizeReasoningModelId(getOwn(payload, 'reasoningModelId')),
+          effortLevel: extractPayloadEffortLevel(payload),
         };
       }
       case 'tool_call': {
-        const toolCallId = asString(getOwn(payload, 'toolCallId'));
-        const rawToolName = asString(getOwn(payload, 'toolName'));
+        const rawToolName = text(payload, 'toolName');
         const args = getOwn(payload, 'args');
         const argsText = rawToolName + asString(args);
         const kiroMeta = extractKiroMeta(payload);
         const proxyTarget =
           rawToolName === 'tool_call' || !kiroMeta.serverName ? parseProxyToolId(args) : null;
-        const serverName = kiroMeta.serverName ?? proxyTarget?.serverName;
         const toolName =
           rawToolName === 'tool_call' && proxyTarget
             ? `mcp_${proxyTarget.serverName}_${proxyTarget.toolName}`
             : rawToolName;
-        const editedFilePaths = extractEditedFilePaths(toolName, args);
         return {
           type: 'tool_call',
           timestampMs,
-          toolCallId,
+          toolCallId: text(payload, 'toolCallId'),
           toolName,
           argsChars: argsText.length,
           argsCjkChars: countCjkChars(argsText),
           editedFilePath: extractEditedFilePath(toolName, args),
-          ...(editedFilePaths ? { editedFilePaths } : {}),
+          editedFilePaths: extractEditedFilePaths(toolName, args),
           toolOrigin: kiroMeta.toolOrigin,
-          serverName,
+          serverName: kiroMeta.serverName ?? proxyTarget?.serverName,
         };
       }
       case 'tool_result': {
-        const toolCallId = asString(getOwn(payload, 'toolCallId'));
-        const content = asString(getOwn(payload, 'content'));
-        const success = getOwn(payload, 'success') !== false;
-        const resultSnippet = extractResultSnippet(content);
-        const hasImages = hasToolResultImages(content, payload);
-        const kiroMeta = extractKiroMeta(payload);
-        const actionTypeRaw = getOwn(payload, 'actionType');
-        const actionType =
-          typeof actionTypeRaw === 'string' && actionTypeRaw.trim()
-            ? actionTypeRaw.trim()
-            : undefined;
+        const content = text(payload, 'content');
         return {
           type: 'tool_result',
           timestampMs,
-          toolCallId,
+          toolCallId: text(payload, 'toolCallId'),
           chars: content.length,
           cjkChars: countCjkChars(content),
-          success,
-          resultSnippet,
-          ...(hasImages ? { hasImages: true } : {}),
-          ...(kiroMeta.serverName ? { serverName: kiroMeta.serverName } : {}),
-          ...(actionType ? { actionType } : {}),
+          success: getOwn(payload, 'success') !== false,
+          resultSnippet: extractResultSnippet(content),
+          hasImages: hasToolResultImages(content, payload) || undefined,
+          serverName: extractKiroMeta(payload).serverName,
+          actionType: nonBlank(getOwn(payload, 'actionType')),
         };
       }
       case 'tombstone': {
-        const kind = asString(getOwn(payload, 'kind'));
-        if (COMPACTION_KIND_RE.test(kind)) {
-          const meta = getOwn(payload, 'metadata');
-          const truncatedRaw = isRecord(meta) ? getOwn(meta, 'truncatedMessageCount') : undefined;
-          const truncatedMessageCount =
-            typeof truncatedRaw === 'number' && Number.isFinite(truncatedRaw)
-              ? Math.max(0, Math.floor(truncatedRaw))
-              : undefined;
-          return {
-            type: 'compaction',
-            timestampMs,
-            kind,
-            ...(truncatedMessageCount !== undefined ? { truncatedMessageCount } : {}),
-          };
+        const kind = text(payload, 'kind');
+        if (!COMPACTION_KIND_RE.test(kind)) {
+          return { type: 'other', timestampMs, rawType: `tombstone:${kind || 'unknown'}` };
         }
-        return { type: 'other', timestampMs, rawType: `tombstone:${kind || 'unknown'}` };
+        const meta = getOwn(payload, 'metadata');
+        const truncated = isRecord(meta) ? getFiniteNumber(meta, 'truncatedMessageCount') : undefined;
+        return {
+          type: 'compaction',
+          timestampMs,
+          kind,
+          truncatedMessageCount: truncated === undefined ? undefined : Math.max(0, Math.floor(truncated)),
+        };
       }
       case 'agent_note': {
-        const content = asString(getOwn(payload, 'content'));
-        const modelMatch = AGENT_NOTE_MODEL_RE.exec(content);
-        const modelName = modelMatch?.[1]?.trim().replace(/\.+$/, '').trim() || undefined;
+        const content = text(payload, 'content');
+        const modelName =
+          AGENT_NOTE_MODEL_RE.exec(content)?.[1]?.trim().replace(/\.+$/, '').trim() || undefined;
         const isPureSessionContext =
           SESSION_CONTEXT_TAG_RE.test(content.trim()) &&
           content.replace(SESSION_CONTEXT_TAG_RE, '').trim().length === 0;
-        const isSystemInjection = !(Boolean(modelName) && isPureSessionContext);
         return {
           type: 'agent_note',
           timestampMs,
-          ...(modelName ? { modelName } : {}),
-          isSystemInjection,
+          modelName,
+          isSystemInjection: !(modelName && isPureSessionContext),
         };
       }
-      case 'ContextualHookInvoked': {
-        const hookName = asString(getOwn(payload, 'name')) || undefined;
-        return {
-          type: 'hook_invoked',
-          timestampMs,
-          ...(hookName ? { hookName } : {}),
-        };
-      }
-      case 'turn_start': {
-        const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
-        return {
-          type: 'turn_start',
-          timestampMs,
-          ...(executionId ? { executionId } : {}),
-        };
-      }
-      case 'turn_end': {
-        const stopReason = asString(getOwn(payload, 'stopReason')).trim() || undefined;
-        const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
+      case 'ContextualHookInvoked':
+        return { type: 'hook_invoked', timestampMs, hookName: text(payload, 'name') || undefined };
+      case 'turn_start':
+        return { type: 'turn_start', timestampMs, executionId: optionalText(payload, 'executionId') };
+      case 'turn_end':
         return {
           type: 'turn_end',
           timestampMs,
-          ...(stopReason ? { stopReason } : {}),
-          ...(executionId ? { executionId } : {}),
+          stopReason: optionalText(payload, 'stopReason'),
+          executionId: optionalText(payload, 'executionId'),
         };
-      }
       case 'session_event': {
-        const category = asString(getOwn(payload, 'category')) || 'unknown';
-        const ctx = getOwn(payload, 'context');
-        const executionId = isRecord(ctx)
-          ? asString(getOwn(ctx, 'executionId')).trim() || undefined
-          : undefined;
-        const status = isRecord(ctx)
-          ? asString(getOwn(ctx, 'status')).trim() || undefined
-          : undefined;
+        const context = getOwn(payload, 'context');
+        const fields = isRecord(context) ? context : {};
         return {
           type: 'session_event',
           timestampMs,
-          category,
-          ...(executionId ? { executionId } : {}),
-          ...(status ? { status } : {}),
+          category: text(payload, 'category') || 'unknown',
+          executionId: optionalText(fields, 'executionId'),
+          status: optionalText(fields, 'status'),
         };
       }
-      case 'pending_interaction': {
-        const toolCallId = asString(getOwn(payload, 'toolCallId')).trim() || undefined;
-        const interactionType = asString(getOwn(payload, 'interactionType')).trim() || undefined;
+      case 'pending_interaction':
         return {
           type: 'pending_interaction',
           timestampMs,
-          ...(toolCallId ? { toolCallId } : {}),
-          ...(interactionType ? { interactionType } : {}),
+          toolCallId: optionalText(payload, 'toolCallId'),
+          interactionType: optionalText(payload, 'interactionType'),
         };
-      }
-      case 'interaction_resolved': {
-        const toolCallId = asString(getOwn(payload, 'toolCallId')).trim() || undefined;
-        return {
-          type: 'interaction_resolved',
-          timestampMs,
-          ...(toolCallId ? { toolCallId } : {}),
-        };
-      }
-      case 'session_metadata': {
-        const key = asString(getOwn(payload, 'key'));
-        const value = getOwn(payload, 'value');
-        if (key === 'displayError' && isRecord(value)) {
-          const message = asString(getOwn(value, 'message')).trim();
-          const errorType = asString(getOwn(value, 'errorType')).trim() || 'UnknownError';
-          const retryErrorType = asString(getOwn(value, 'retryErrorType')).trim() || undefined;
-          const errorSource = asString(getOwn(value, 'errorSource')).trim() || undefined;
-          const executionId = asString(getOwn(payload, 'executionId')).trim() || undefined;
-          return {
-            type: 'display_error',
-            timestampMs,
-            ...(executionId ? { executionId } : {}),
-            message,
-            errorType,
-            ...(retryErrorType ? { retryErrorType } : {}),
-            ...(errorSource ? { errorSource } : {}),
-          };
-        }
-        if (key === 'creditSplit' && isRecord(value)) {
-          return {
-            type: 'credit_split',
-            timestampMs,
-            main: asFiniteNumber(getOwn(value, 'main')),
-            delegated: asFiniteNumber(getOwn(value, 'delegated')),
-            auxiliary: asFiniteNumber(getOwn(value, 'auxiliary')),
-          };
-        }
-        if (key === 'contextUsage' && isRecord(value)) {
-          return {
-            type: 'context_usage',
-            timestampMs,
-            usagePercentage: asFiniteNumber(getOwn(value, 'usagePercentage')),
-          };
-        }
-        if (key === 'effortLevel' || key === 'reasoningEffort') {
-          const effortLevel = normalizeEffortLevel(value);
-          if (effortLevel) {
-            const previousEffortLevel = isRecord(value)
-              ? normalizeEffortLevel(getOwn(value, 'previous') ?? getOwn(value, 'previousEffortLevel'))
-              : undefined;
-            return {
-              type: 'effort_level_change',
-              timestampMs,
-              effortLevel,
-              ...(previousEffortLevel ? { previousEffortLevel } : {}),
-            };
-          }
-        }
-        return { type: 'other', timestampMs, rawType: `session_metadata:${key}` };
-      }
+      case 'interaction_resolved':
+        return { type: 'interaction_resolved', timestampMs, toolCallId: optionalText(payload, 'toolCallId') };
+      case 'session_metadata':
+        return this.parseMetadata(payload, timestampMs);
       default:
         return { type: 'other', timestampMs, rawType: payloadType || 'unknown' };
     }
+  }
+
+  private parseMetadata(payload: Record<string, unknown>, timestampMs: number): ParsedSessionEvent {
+    const key = text(payload, 'key');
+    const value = getOwn(payload, 'value');
+    if (key === 'displayError' && isRecord(value)) {
+      return {
+        type: 'display_error',
+        timestampMs,
+        executionId: optionalText(payload, 'executionId'),
+        message: text(value, 'message').trim(),
+        errorType: optionalText(value, 'errorType') ?? 'UnknownError',
+        retryErrorType: optionalText(value, 'retryErrorType'),
+      };
+    }
+    if (key === 'creditSplit' && isRecord(value)) {
+      return {
+        type: 'credit_split',
+        timestampMs,
+        main: getFiniteNumber(value, 'main') ?? 0,
+        delegated: getFiniteNumber(value, 'delegated') ?? 0,
+        auxiliary: getFiniteNumber(value, 'auxiliary') ?? 0,
+      };
+    }
+    if (key === 'contextUsage' && isRecord(value)) {
+      return {
+        type: 'context_usage',
+        timestampMs,
+        usagePercentage: getFiniteNumber(value, 'usagePercentage') ?? 0,
+      };
+    }
+    if (key === 'effortLevel' || key === 'reasoningEffort') {
+      const effortLevel = normalizeEffortLevel(value);
+      if (effortLevel) {
+        const previousEffortLevel = isRecord(value)
+          ? normalizeEffortLevel(getOwn(value, 'previous') ?? getOwn(value, 'previousEffortLevel'))
+          : undefined;
+        return { type: 'effort_level_change', timestampMs, effortLevel, previousEffortLevel };
+      }
+    }
+    return { type: 'other', timestampMs, rawType: `session_metadata:${key}` };
   }
 }

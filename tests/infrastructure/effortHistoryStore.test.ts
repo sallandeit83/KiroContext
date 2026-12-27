@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { ParsedSessionEvent } from '../../src/domain/models/SessionSnapshot';
+import type { EffortChangeRecord } from '../../src/domain/ports/EffortHistoryPort';
 import {
-  VsCodeEffortHistoryStore,
   computeEffortChangeTimestampMs,
   mergeEventsWithEffortChanges,
-  type EffortChangeRecord,
-} from '../../src/infrastructure/storage/VsCodeEffortHistoryStore';
+} from '../../src/domain/services/EffortChanges';
+import { VsCodeEffortHistoryStore } from '../../src/infrastructure/storage/VsCodeEffortHistoryStore';
 import type { MementoLike } from '../../src/infrastructure/storage/VsCodeCalibrationStore';
 
 class MemoryMemento implements MementoLike {

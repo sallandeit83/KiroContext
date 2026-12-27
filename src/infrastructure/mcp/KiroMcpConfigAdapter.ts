@@ -1,6 +1,7 @@
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getOwn, isRecord } from '../../domain/jsonGuards';
 import type {
   AgyDartStatusSnapshot,
   McpConfigPort,
@@ -10,6 +11,7 @@ import type {
   McpServerStatus,
 } from '../../domain/ports/McpConfigPort';
 import type { VsCodeCommandsLike } from '../keepalive/IdeCommandKeepaliveTransport';
+import { pathExists, readMcpServers, recordEntries } from '../fsSafe';
 import { BundledMcpRuntimeSyncer, readMcpManifestVersions } from './BundledMcpRuntimeSyncer';
 
 export const KIRO_MCP_REFRESH_COMMAND = 'kiroAgent.views.mcpServerStatus.refresh';
@@ -87,50 +89,16 @@ function mergeAutoApprove(existing: unknown, defaults: readonly string[]): strin
   return [...merged];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function readMcpServers(filePath: string): Promise<Record<string, Record<string, unknown>>> {
-  try {
-    const raw = await readFile(filePath, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) {
-      return {};
-    }
-    const servers = getOwn(parsed, 'mcpServers');
-    if (!isRecord(servers)) {
-      return {};
-    }
-    const result: Record<string, Record<string, unknown>> = {};
-    for (const key of Object.keys(servers)) {
-      const val = getOwn(servers, key);
-      if (isRecord(val)) {
-        result[key] = val;
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
-}
-
 function formatBackupTimestamp(now: Date): string {
   const pad = (n: number): string => String(n).padStart(2, '0');
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${now.getTime()}`;
+}
+
+interface ResolvedRuntime {
+  readonly runtimeDir: string;
+  readonly installed: boolean;
+  readonly source: McpRuntimeSource;
+  readonly versions?: McpRuntimeVersions;
 }
 
 export class KiroMcpConfigAdapter implements McpConfigPort {
@@ -154,63 +122,33 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
     return join(workspacePath, '.kiro', 'steering', 'context-care-routing.md');
   }
 
-  private async resolveRuntime(): Promise<{
-    runtimeDir: string;
-    installed: boolean;
-    source: McpRuntimeSource;
-    versions?: McpRuntimeVersions;
-  }> {
+  private async inspectRuntime(runtimeDir: string, source: McpRuntimeSource): Promise<ResolvedRuntime> {
+    const [fastOk, ctxOk, versions] = await Promise.all([
+      pathExists(join(runtimeDir, 'fast', 'mcp-server.mjs')),
+      pathExists(join(runtimeDir, 'context', 'server.js')),
+      readMcpManifestVersions(runtimeDir),
+    ]);
+    return { runtimeDir, installed: fastOk && ctxOk, source, versions };
+  }
+
+  private async resolveRuntime(): Promise<ResolvedRuntime> {
     if (this.customPluginPath) {
-      const [fastOk, ctxOk, versions] = await Promise.all([
-        exists(join(this.customPluginPath, 'fast', 'mcp-server.mjs')),
-        exists(join(this.customPluginPath, 'context', 'server.js')),
-        readMcpManifestVersions(this.customPluginPath),
-      ]);
-      return {
-        runtimeDir: this.customPluginPath,
-        installed: fastOk && ctxOk,
-        source: 'custom',
-        versions,
-      };
+      return this.inspectRuntime(this.customPluginPath, 'custom');
     }
 
     if (this.bundledMcpPath) {
       const syncRes = await this.runtimeSyncer.sync(this.bundledMcpPath, this.managedMcpPath);
       if (syncRes.ok) {
-        return {
-          runtimeDir: syncRes.runtimeDir,
-          installed: true,
-          source: 'bundled',
-          versions: syncRes.versions,
-        };
+        return { runtimeDir: syncRes.runtimeDir, installed: true, source: 'bundled', versions: syncRes.versions };
       }
       // Fallback directly to extension bundled dir if managed sync encountered a permission error
-      const [bundledFastOk, bundledCtxOk, bundledVersions] = await Promise.all([
-        exists(join(this.bundledMcpPath, 'fast', 'mcp-server.mjs')),
-        exists(join(this.bundledMcpPath, 'context', 'server.js')),
-        readMcpManifestVersions(this.bundledMcpPath),
-      ]);
-      if (bundledFastOk && bundledCtxOk) {
-        return {
-          runtimeDir: this.bundledMcpPath,
-          installed: true,
-          source: 'bundled',
-          versions: bundledVersions,
-        };
+      const bundled = await this.inspectRuntime(this.bundledMcpPath, 'bundled');
+      if (bundled.installed) {
+        return bundled;
       }
     }
 
-    const [fastOk, ctxOk, versions] = await Promise.all([
-      exists(join(DEFAULT_CONTEXT_CARE_PATH, 'fast', 'mcp-server.mjs')),
-      exists(join(DEFAULT_CONTEXT_CARE_PATH, 'context', 'server.js')),
-      readMcpManifestVersions(DEFAULT_CONTEXT_CARE_PATH),
-    ]);
-    return {
-      runtimeDir: DEFAULT_CONTEXT_CARE_PATH,
-      installed: fastOk && ctxOk,
-      source: 'external',
-      versions,
-    };
+    return this.inspectRuntime(DEFAULT_CONTEXT_CARE_PATH, 'external');
   }
 
   async detect(workspacePaths: readonly string[]): Promise<AgyDartStatusSnapshot> {
@@ -232,28 +170,23 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
       if (!steeringPath) {
         steeringPath = candidateSteering;
       }
-      if (await exists(candidateSteering)) {
+      if (await pathExists(candidateSteering)) {
         steeringInstalled = true;
         steeringPath = candidateSteering;
       }
     }
 
+    const scopes = [
+      ['workspace', workspaceServers],
+      ['user', userServers],
+    ] as const;
     const resolveServer = (name: 'fast' | 'context'): McpServerStatus => {
-      const wsMatch = this.findMatchingEntry(workspaceServers, name);
-      if (wsMatch) {
-        return {
-          name,
-          status: getOwn(wsMatch.entry, 'disabled') === true ? 'disabled' : 'enabled',
-          scope: 'workspace',
-        };
-      }
-      const userMatch = this.findMatchingEntry(userServers, name);
-      if (userMatch) {
-        return {
-          name,
-          status: getOwn(userMatch.entry, 'disabled') === true ? 'disabled' : 'enabled',
-          scope: 'user',
-        };
+      for (const [scope, servers] of scopes) {
+        const match = this.findMatchingEntry(servers, name);
+        if (match) {
+          const status = getOwn(match.entry, 'disabled') === true ? 'disabled' : 'enabled';
+          return { name, status, scope };
+        }
       }
       return { name, status: 'missing', scope: 'none' };
     };
@@ -275,63 +208,45 @@ export class KiroMcpConfigAdapter implements McpConfigPort {
     const runtime = await this.resolveRuntime();
     const fastScript = join(runtime.runtimeDir, 'fast', 'mcp-server.mjs');
     const ctxScript = join(runtime.runtimeDir, 'context', 'server.js');
+    let backupPath: string | undefined;
+    const rejected = (message: string): McpConfigureResult => ({
+      ok: false,
+      configPath,
+      backupPath,
+      reconnectedServers: [],
+      refreshedView: false,
+      message,
+    });
 
     if (!runtime.installed) {
-      return {
-        ok: false,
-        configPath,
-        reconnectedServers: [],
-        refreshedView: false,
-        message: `未检测到完整的 Context-Care MCP 服务端脚本（请检查设置项 kiroContext.contextCarePath：${runtime.runtimeDir}）`,
-      };
+      return rejected(
+        `未检测到完整的 Context-Care MCP 服务端脚本（请检查设置项 kiroContext.contextCarePath：${runtime.runtimeDir}）`,
+      );
     }
 
     const settingsDir = join(workspacePath, '.kiro', 'settings');
     await mkdir(settingsDir, { recursive: true });
 
     let rootObj: Record<string, unknown> = {};
-    let backupPath: string | undefined;
 
-    if (await exists(configPath)) {
+    if (await pathExists(configPath)) {
       const raw = await readFile(configPath, 'utf8');
       backupPath = `${configPath}.bak.${formatBackupTimestamp(new Date())}`;
       await writeFile(backupPath, raw, 'utf8');
 
+      let parsed: unknown;
       try {
-        const parsed: unknown = JSON.parse(raw);
-        if (!isRecord(parsed)) {
-          return {
-            ok: false,
-            configPath,
-            backupPath,
-            reconnectedServers: [],
-            refreshedView: false,
-            message: '现有 mcp.json 根节点不是 JSON 对象，已自动备份但未覆盖',
-          };
-        }
-        rootObj = { ...parsed };
+        parsed = JSON.parse(raw);
       } catch {
-        return {
-          ok: false,
-          configPath,
-          backupPath,
-          reconnectedServers: [],
-          refreshedView: false,
-          message: '现有 mcp.json 不是合法 JSON，已自动备份但未覆盖',
-        };
+        return rejected('现有 mcp.json 不是合法 JSON，已自动备份但未覆盖');
       }
+      if (!isRecord(parsed)) {
+        return rejected('现有 mcp.json 根节点不是 JSON 对象，已自动备份但未覆盖');
+      }
+      rootObj = { ...parsed };
     }
 
-    const rawServers = getOwn(rootObj, 'mcpServers');
-    const servers: Record<string, Record<string, unknown>> = {};
-    if (isRecord(rawServers)) {
-      for (const key of Object.keys(rawServers)) {
-        const val = getOwn(rawServers, key);
-        if (isRecord(val)) {
-          servers[key] = { ...val };
-        }
-      }
-    }
+    const servers = recordEntries(getOwn(rootObj, 'mcpServers'));
 
     const fastKey = this.findMatchingEntry(servers, 'fast')?.key ?? 'fast';
     const ctxKey = this.findMatchingEntry(servers, 'context')?.key ?? 'context';

@@ -16,17 +16,12 @@ function makeVm(primaryMode: 'warm' | 'cold'): SidebarViewModel {
       id: 'sess_abc',
       shortId: 'sess_abc',
       title: '<img src=x onerror=alert(1)>',
-      modelId: 'claude-opus-5.5',
       modelDisplay: 'Claude Opus 5.5',
-      status: 'active',
     },
     ttl: {
       ttlSec: 300,
-      remainingSec: primaryMode === 'warm' ? 180 : 0,
       lastLlmAtMs: 1_000_000,
       source: 'history',
-      confidence: 'high',
-      health: primaryMode === 'warm' ? 'safe' : 'expired',
       lowerBoundSec: 295,
       upperBoundSec: 325,
     },
@@ -152,7 +147,6 @@ function makeVm(primaryMode: 'warm' | 'cold'): SidebarViewModel {
       fast: { name: 'fast', status: 'enabled', scope: 'user' },
       context: { name: 'context', status: 'missing', scope: 'none' },
     },
-    updatedAtMs: 1_120_000,
   };
 }
 
@@ -378,7 +372,6 @@ describe('Webview renderers', () => {
       ...baseVm,
       activeSession: {
         ...baseVm.activeSession!,
-        modelId: 'auto',
         modelDisplay: 'Auto',
       },
       kpi: {

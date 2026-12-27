@@ -1,7 +1,9 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { ParsedSessionEvent } from '../../domain/models/SessionSnapshot';
+import type { SessionLogPort } from '../../domain/ports/SessionLogPort';
 import { MessagesJsonlParser } from './MessagesJsonlParser';
 
 export interface IncrementalReadResult {
@@ -10,36 +12,29 @@ export interface IncrementalReadResult {
   readonly byteOffset: number;
 }
 
-export class KiroSessionWatcher {
+export class KiroSessionWatcher implements SessionLogPort {
   private filePath: string | null = null;
   private metaFilePath: string | null = null;
   private byteOffset = 0;
   private lastMetaSignature: string | null = null;
-  private parser: MessagesJsonlParser;
+  private readonly parser = new MessagesJsonlParser();
   private decoder = new StringDecoder('utf8');
   private fsWatcher: FSWatcher | null = null;
   private metaFsWatcher: FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private metaDebounceTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
-  private reading = false;
-  private pendingRead = false;
   private checkingMeta = false;
+  private readTail: Promise<unknown> = Promise.resolve();
+  private generation = 0;
 
-  constructor(private readonly onCorruptLine?: (line: string, error: unknown) => void) {
-    this.parser = new MessagesJsonlParser(onCorruptLine);
-  }
-
-  get currentFilePath(): string | null {
-    return this.filePath;
-  }
-
-  get currentByteOffset(): number {
-    return this.byteOffset;
+  attachSession(sessionDir: string): void {
+    this.attach(join(sessionDir, 'messages.jsonl'), join(sessionDir, 'session.json'));
   }
 
   attach(filePath: string, metaFilePath?: string): void {
     this.stopWatching();
+    this.generation += 1;
     this.filePath = filePath;
     this.metaFilePath = metaFilePath ?? null;
     this.byteOffset = 0;
@@ -48,8 +43,9 @@ export class KiroSessionWatcher {
     this.decoder = new StringDecoder('utf8');
   }
 
+  /** Calls `onChange` when the log may hold unread content; reading is left to the caller. */
   startWatching(
-    onDelta: (result: IncrementalReadResult) => void,
+    onChange: () => void,
     debounceMs = 150,
     pollIntervalMs = 1000,
     onMetaChange?: () => void,
@@ -63,9 +59,7 @@ export class KiroSessionWatcher {
       if (this.debounceTimer) {
         clearTimeout(this.debounceTimer);
       }
-      this.debounceTimer = setTimeout(() => {
-        void this.runGuardedRead(onDelta);
-      }, debounceMs);
+      this.debounceTimer = setTimeout(onChange, debounceMs);
     };
 
     try {
@@ -103,7 +97,11 @@ export class KiroSessionWatcher {
     }
 
     this.pollTimer = setInterval(() => {
-      void this.runGuardedRead(onDelta);
+      void this.hasUnread().then((unread) => {
+        if (unread) {
+          onChange();
+        }
+      });
       if (this.metaFilePath && onMetaChange) {
         void this.checkMetaChanged(onMetaChange);
       }
@@ -152,29 +150,31 @@ export class KiroSessionWatcher {
     }
   }
 
-  private async runGuardedRead(onDelta: (result: IncrementalReadResult) => void): Promise<void> {
-    if (this.reading) {
-      this.pendingRead = true;
-      return;
+  private async hasUnread(): Promise<boolean> {
+    if (!this.filePath) {
+      return false;
     }
-    this.reading = true;
     try {
-      const result = await this.readIncremental();
-      if (result.wasReset || result.events.length > 0) {
-        onDelta(result);
-      }
-    } finally {
-      this.reading = false;
-      if (this.pendingRead) {
-        this.pendingRead = false;
-        void this.runGuardedRead(onDelta);
-      }
+      return (await stat(this.filePath)).size !== this.byteOffset;
+    } catch {
+      return false;
     }
   }
 
-  async readIncremental(): Promise<IncrementalReadResult> {
-    if (!this.filePath) {
-      return { events: [], wasReset: false, byteOffset: 0 };
+  /** Reads are serialized: overlapping calls would otherwise advance the offset twice. */
+  readIncremental(): Promise<IncrementalReadResult> {
+    const generation = this.generation;
+    const run = this.readTail.then(() => this.readFrom(generation));
+    this.readTail = run.catch(() => undefined);
+    return run;
+  }
+
+  private async readFrom(generation: number): Promise<IncrementalReadResult> {
+    // A read requested for a previously attached file must not touch the current offset
+    const superseded = (): boolean => generation !== this.generation;
+    const nothing = (): IncrementalReadResult => ({ events: [], wasReset: false, byteOffset: this.byteOffset });
+    if (superseded() || !this.filePath) {
+      return nothing();
     }
 
     let fileSize: number;
@@ -182,7 +182,10 @@ export class KiroSessionWatcher {
       const fileStat = await stat(this.filePath);
       fileSize = fileStat.size;
     } catch {
-      return { events: [], wasReset: false, byteOffset: this.byteOffset };
+      return nothing();
+    }
+    if (superseded()) {
+      return nothing();
     }
 
     let wasReset = false;
@@ -213,6 +216,9 @@ export class KiroSessionWatcher {
           break;
         }
         totalRead += bytesRead;
+      }
+      if (superseded()) {
+        return nothing();
       }
 
       this.byteOffset += totalRead;
@@ -249,6 +255,7 @@ export class KiroSessionWatcher {
 
   dispose(): void {
     this.stopWatching();
+    this.generation += 1;
     this.filePath = null;
     this.metaFilePath = null;
     this.byteOffset = 0;

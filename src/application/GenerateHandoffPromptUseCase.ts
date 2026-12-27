@@ -16,10 +16,6 @@ export class GenerateHandoffPromptUseCase {
     this.builder = builder ?? new HandoffPromptBuilder();
   }
 
-  previewWarm(input: WarmHandoffInput): HandoffDraft {
-    return this.builder.buildWarm(input);
-  }
-
   previewCold(input: ColdHandoffInput): HandoffDraft {
     return this.builder.buildCold(input);
   }

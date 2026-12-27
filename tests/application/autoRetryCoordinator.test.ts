@@ -132,26 +132,6 @@ describe('AutoRetryCoordinator', () => {
     expect(res.ok).toBe(false);
   });
 
-  it('supports manual sendContinueNow and marks active interruption handled to prevent duplicate auto-send', async () => {
-    const ide = createMockTransport({ mode: 'ide-command', available: true });
-    const coordinator = new AutoRetryCoordinator(
-      new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 }),
-      [ide],
-    );
-
-    await coordinator.probeTransport();
-    coordinator.onSessionAttached('sess_manual', 0);
-    coordinator.observeState(makeInterruptionState('exec-m1', 2), 10_000);
-    expect(coordinator.getSnapshot().pendingRetry?.interruptionId).toBe('exec-m1');
-
-    const manualRes = await coordinator.sendContinueNow('sess_manual', 'continue');
-    expect(manualRes.ok).toBe(true);
-    expect(ide.sendMock).toHaveBeenCalledTimes(1);
-    expect(coordinator.getSnapshot().pendingRetry).toBeNull();
-    // Manual continue does not consume automatic consecutive retry count
-    expect(coordinator.getSnapshot().consecutiveRetries).toBe(0);
-  });
-
   it('trips circuit after 2 consecutive transport send failures', async () => {
     const ide = createMockTransport({
       mode: 'ide-command',
@@ -191,4 +171,29 @@ describe('AutoRetryCoordinator', () => {
     expect(coordinator.getSnapshot().circuitTripped).toBe(true);
     expect(coordinator.getSnapshot().enabled).toBe(false);
   });
-});
+
+  it('allows re-checking the switch after the consecutive limit pauses auto continue', async () => {
+    const ide = createMockTransport({ mode: 'ide-command', available: true });
+    const coordinator = new AutoRetryCoordinator(
+      new AutoRetryPolicy({ maxRetries: 1, delaySec: 3 }),
+      [ide],
+    );
+    await coordinator.probeTransport();
+    coordinator.onSessionAttached('sess_re', 0);
+    coordinator.observeState(makeInterruptionState('e1', 1), 0);
+    await coordinator.tick({
+      sessionId: 'sess_re',
+      promptText: 'continue',
+      nowMs: 60_000,
+      livePhase: 'idle',
+      sessionStatus: 'failed',
+    });
+    coordinator.observeState(makeInterruptionState('e2', 3), 61_000);
+    expect(coordinator.getSnapshot().enabled).toBe(false);
+
+    const res = coordinator.setEnabled(true, 4);
+
+    expect(res.ok).toBe(true);
+    expect(coordinator.getSnapshot().enabled).toBe(true);
+    expect(coordinator.getSnapshot().consecutiveRetries).toBe(0);
+  });});

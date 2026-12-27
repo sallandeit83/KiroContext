@@ -31,24 +31,28 @@ export class TtlWindow {
   }
 
   remainingSecAt(lastLlmAtMs: number | null, nowMs: number): number {
-    if (lastLlmAtMs === null || !Number.isFinite(lastLlmAtMs)) {
-      return 0;
-    }
-    const elapsedSec = Math.max(0, (nowMs - lastLlmAtMs) / 1000);
-    return Math.max(0, Math.round(this.ttlSec - elapsedSec));
+    return remainingTtlSec(this.ttlSec, lastLlmAtMs, nowMs);
   }
 
   statusAt(lastLlmAtMs: number | null, nowMs: number): TtlHealthStatus {
-    const remaining = this.remainingSecAt(lastLlmAtMs, nowMs);
-    if (remaining <= 0) {
-      return 'expired';
-    }
-    if (remaining <= 30) {
-      return 'danger';
-    }
-    if (remaining <= 90) {
-      return 'warn';
-    }
-    return 'safe';
+    return ttlHealthOf(this.remainingSecAt(lastLlmAtMs, nowMs));
   }
+}
+
+export function remainingTtlSec(ttlSec: number, lastLlmAtMs: number | null, nowMs: number): number {
+  if (lastLlmAtMs === null || !Number.isFinite(lastLlmAtMs)) {
+    return 0;
+  }
+  const elapsedSec = Math.max(0, (nowMs - lastLlmAtMs) / 1000);
+  return Math.max(0, Math.round(ttlSec - elapsedSec));
+}
+
+export function ttlHealthOf(remainingSec: number): TtlHealthStatus {
+  if (remainingSec <= 0) {
+    return 'expired';
+  }
+  if (remainingSec <= 30) {
+    return 'danger';
+  }
+  return remainingSec <= 90 ? 'warn' : 'safe';
 }

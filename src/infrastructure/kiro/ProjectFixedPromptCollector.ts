@@ -1,28 +1,14 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getOwn } from '../../domain/jsonGuards';
 import type { ExternalFixedPromptStats } from '../../domain/models/ContextComposition';
 import { countCjkChars } from '../../domain/services/TokenEstimator';
+import { readMcpServers, readTextSafe } from '../fsSafe';
 
 // Kiro v1.6.8 uses deferred MCP tool loading (tool_load): uninvoked enabled servers
 // contribute tool catalog stubs (~50 tokens/server average across multi-tool servers).
 const ESTIMATED_TOKENS_PER_DEFERRED_MCP_INDEX = 50;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function getOwn<T = unknown>(obj: Record<string, unknown>, key: string): T | undefined {
-  return Object.hasOwn(obj, key) ? (obj[key] as T) : undefined;
-}
-
-async function readTextSafe(filePath: string): Promise<string | null> {
-  try {
-    return await readFile(filePath, 'utf8');
-  } catch {
-    return null;
-  }
-}
 
 function extractSkillFrontmatter(text: string): string {
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
@@ -30,35 +16,6 @@ function extractSkillFrontmatter(text: string): string {
     return match[1].trim();
   }
   return text.slice(0, 280).trim();
-}
-
-async function readMcpServerEntries(
-  filePath: string,
-): Promise<Record<string, { disabled: boolean }>> {
-  const raw = await readTextSafe(filePath);
-  if (!raw) {
-    return {};
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!isRecord(parsed)) {
-      return {};
-    }
-    const servers = getOwn(parsed, 'mcpServers');
-    if (!isRecord(servers)) {
-      return {};
-    }
-    const result: Record<string, { disabled: boolean }> = {};
-    for (const key of Object.keys(servers)) {
-      const entry = getOwn(servers, key);
-      if (isRecord(entry)) {
-        result[key] = { disabled: getOwn(entry, 'disabled') === true };
-      }
-    }
-    return result;
-  } catch {
-    return {};
-  }
 }
 
 export class ProjectFixedPromptCollector {
@@ -131,18 +88,14 @@ export class ProjectFixedPromptCollector {
     }
 
     // 4. Enabled MCP servers (user + workspace merged; workspace overrides user)
-    const mergedMcp: Record<string, { disabled: boolean }> = {
-      ...(await readMcpServerEntries(join(this.kiroHome, 'settings', 'mcp.json'))),
-    };
+    let mergedMcp = await readMcpServers(join(this.kiroHome, 'settings', 'mcp.json'));
     for (const ws of workspacePaths) {
-      const wsMcp = await readMcpServerEntries(join(ws, '.kiro', 'settings', 'mcp.json'));
-      for (const key of Object.keys(wsMcp)) {
-        mergedMcp[key] = wsMcp[key]!;
-      }
+      mergedMcp = { ...mergedMcp, ...(await readMcpServers(join(ws, '.kiro', 'settings', 'mcp.json'))) };
     }
 
-    const mcpServerNames = Object.keys(mergedMcp)
-      .filter((k) => !mergedMcp[k]?.disabled)
+    const mcpServerNames = Object.entries(mergedMcp)
+      .filter(([, entry]) => getOwn(entry, 'disabled') !== true)
+      .map(([name]) => name)
       .sort();
 
     return {
