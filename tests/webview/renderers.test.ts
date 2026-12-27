@@ -124,8 +124,6 @@ function makeVm(primaryMode: 'warm' | 'cold'): SidebarViewModel {
       autoSendSupported: true,
       consecutiveRetries: 0,
       maxRetries: 3,
-      totalSessionRetries: 0,
-      sessionHardLimit: 20,
       delaySec: 5,
       circuitTripped: false,
       tripReason: null,
@@ -448,7 +446,6 @@ describe('Webview renderers', () => {
         enabled: true,
         consecutiveRetries: 1,
         maxRetries: 5,
-        totalSessionRetries: 2,
         delaySec: 10,
         pendingRetry: {
           interruptionId: 'exec-1',

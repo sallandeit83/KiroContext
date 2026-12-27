@@ -71,7 +71,6 @@ describe('AutoRetryPolicy', () => {
     expect(policy.getState().pendingRetry?.delaySec).toBe(5);
     policy.recordSendSuccess('e1');
     expect(policy.getState().consecutiveRetries).toBe(1);
-    expect(policy.getState().totalSessionRetries).toBe(1);
 
     // Attempt 2 (network, consecutive): 10s
     policy.observe(makeState(makeInterruption({ id: 'e2', eventIndex: 6 }), { eventCount: 7 }), 20_000);
@@ -85,7 +84,6 @@ describe('AutoRetryPolicy', () => {
       40_000,
     );
     expect(policy.getState().consecutiveRetries).toBe(0);
-    expect(policy.getState().totalSessionRetries).toBe(2);
 
     // Next throttle error starts from min 15s (not 20s)
     policy.observe(
@@ -170,19 +168,29 @@ describe('AutoRetryPolicy', () => {
     expect(policy.getState().pendingRetry).toBeNull();
   });
 
-  it('trips circuit when session hard limit (20) or 2 consecutive transport failures are hit', () => {
-    const policy = new AutoRetryPolicy({ maxRetries: 3, delaySec: 5, sessionHardLimit: 2 });
+  it('has no per-session total, however many times it has already continued', () => {
+    const policy = new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 });
     policy.onSessionAttached('sess_4', 0);
+    for (let i = 1; i <= 25; i++) {
+      const interruption = makeInterruption({ id: `e${i}`, eventIndex: i * 3 });
+      policy.observe(makeState(interruption, { eventCount: i * 3 + 1 }), i * 1000);
+      expect(policy.getState().pendingRetry?.interruptionId).toBe(`e${i}`);
+      policy.recordSendSuccess(`e${i}`);
+      expect(policy.getState().circuitTripped).toBe(false);
+      expect(policy.getState().enabled).toBe(true);
+      policy.observe(makeState(null, { latestTurnOutcome: 'success', eventCount: i * 3 + 2 }), i * 1000 + 500);
+    }
+  });
 
-    policy.observe(makeState(makeInterruption({ id: 'e1', eventIndex: 1 }), { eventCount: 2 }), 1000);
-    policy.recordSendSuccess('e1');
-    policy.observe(makeState(null, { latestTurnOutcome: 'success', eventCount: 3 }), 2000);
-    policy.observe(makeState(makeInterruption({ id: 'e2', eventIndex: 4 }), { eventCount: 5 }), 3000);
-    policy.recordSendSuccess('e2');
-    expect(policy.getState().circuitTripped).toBe(true);
-    expect(policy.getState().enabled).toBe(false);
+  it('follows the log down when it shrinks, so later interruptions are still continued', () => {
+    const policy = new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 });
+    policy.onSessionAttached('sess_cut', 100);
+    policy.observe(makeState(null, { eventCount: 4 }), 1000);
+    policy.observe(makeState(makeInterruption({ id: 'new', eventIndex: 5 }), { eventCount: 6 }), 2000);
+    expect(policy.getState().pendingRetry?.interruptionId).toBe('new');
+  });
 
-    // Transport failure circuit test
+  it('trips circuit after 2 consecutive transport failures', () => {
     const policy2 = new AutoRetryPolicy({ maxRetries: 5, delaySec: 5 });
     policy2.onSessionAttached('sess_5', 0);
     policy2.recordSendFailure('f1', 'IDE 超时');

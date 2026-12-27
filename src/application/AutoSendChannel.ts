@@ -24,7 +24,12 @@ async function canAutoSend(transport: KeepaliveTransportPort): Promise<boolean> 
 export class AutoSendChannel {
   private current: KeepaliveTransportPort | null = null;
 
-  constructor(private readonly transports: readonly KeepaliveTransportPort[]) {}
+  constructor(private transports: readonly KeepaliveTransportPort[]) {}
+
+  /** Swaps in rebuilt transports; the last working one stays reported until the next probe. */
+  use(transports: readonly KeepaliveTransportPort[]): void {
+    this.transports = transports;
+  }
 
   /** The transport last seen working; null until probed or when none is usable. */
   get active(): KeepaliveTransportPort | null {
@@ -32,13 +37,13 @@ export class AutoSendChannel {
   }
 
   async probe(): Promise<void> {
-    this.current = null;
     for (const transport of this.transports) {
       if (await canAutoSend(transport)) {
         this.current = transport;
         return;
       }
     }
+    this.current = null;
   }
 
   /** Tries each usable transport in order and reports the first failure if all fail. */

@@ -113,12 +113,15 @@ class KiroContextHost implements vscode.Disposable {
       onNotice: (notice) => this.notify(notice),
     });
     this.viewProvider = new KiroContextViewProvider(context.extensionUri, (msg) => {
-      void this.handleWebviewMessage(msg);
+      void this.handleWebviewMessage(msg).catch((error: unknown) => {
+        this.toast('error', `操作失败：${error instanceof Error ? error.message : String(error)}`);
+      });
     });
   }
 
   async start(): Promise<void> {
-    await this.sessions.refresh();
+    // A failed first refresh is retried by the periodic scan, so monitoring starts either way
+    await this.sessions.refresh().catch(() => undefined);
     this.timers = [
       setInterval(() => void this.onSecondTick(), 1000),
       setInterval(() => void this.sessions.discover(), 10_000),
@@ -133,7 +136,7 @@ class KiroContextHost implements vscode.Disposable {
     this.settings = readSettings();
     const { sources, transports } = createAdapters(this.context.extensionPath, this.settings);
     this.sources = sources;
-    this.automation.reconfigure(this.settings, transports);
+    this.automation.reconfigure(this.settings, transports.auto);
     this.sessions.reconfigure(sources);
     void this.sessions.refresh();
   }
@@ -376,7 +379,8 @@ class KiroContextHost implements vscode.Disposable {
 
 export function activate(context: vscode.ExtensionContext): void {
   const host = new KiroContextHost(context);
-  const command = (name: string, run: () => void) =>
+  // VS Code reports a rejected command itself
+  const command = (name: string, run: () => unknown) =>
     vscode.commands.registerCommand(`kiroContext.${name}`, run);
 
   context.subscriptions.push(
@@ -385,16 +389,16 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     command('focus', () => host.viewProvider.reveal()),
-    command('refresh', () => void host.refresh()),
-    command('copyWarmHandoff', () => void host.copyWarmHandoff()),
-    command('copyColdHandoff', () => void host.copyColdHandoff()),
-    command('configureMcp', () => void host.configureMcpWorkspace()),
+    command('refresh', () => host.refresh()),
+    command('copyWarmHandoff', () => host.copyWarmHandoff()),
+    command('copyColdHandoff', () => host.copyColdHandoff()),
+    command('configureMcp', () => host.configureMcpWorkspace()),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('kiroContext')) {
         host.onConfigurationChanged();
       }
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => void host.refresh()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => void host.refresh().catch(() => undefined)),
   );
 
   void host.start();

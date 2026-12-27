@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AutoRetryCoordinator } from '../../src/application/AutoRetryCoordinator';
+import { AutoSendChannel } from '../../src/application/AutoSendChannel';
 import type {
   KeepaliveSendResult,
   KeepaliveTransportMode,
@@ -63,12 +64,13 @@ function makeInterruptionState(
 describe('AutoRetryCoordinator', () => {
   it('defaults to enabled ON when transport is available and sends continue after backoff delay', async () => {
     const ide = createMockTransport({ mode: 'ide-command', available: true });
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new AutoRetryCoordinator(
       new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 }),
-      [ide],
+      channel,
     );
 
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionAttached('sess_1', 2);
     expect(coordinator.getSnapshot().enabled).toBe(true);
     expect(coordinator.getSnapshot().autoSendSupported).toBe(true);
@@ -118,12 +120,13 @@ describe('AutoRetryCoordinator', () => {
 
   it('reports enabled=false and rejects enabling when no auto transport is available', async () => {
     const ide = createMockTransport({ mode: 'ide-command', available: false });
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new AutoRetryCoordinator(
       new AutoRetryPolicy({ maxRetries: 3, delaySec: 5 }),
-      [ide],
+      channel,
     );
 
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionAttached('sess_no_tx', 0);
 
     expect(coordinator.getSnapshot().autoSendSupported).toBe(false);
@@ -138,12 +141,13 @@ describe('AutoRetryCoordinator', () => {
       available: true,
       sendResult: { ok: false, mode: 'ide-command', message: 'IDE 命令失败' },
     });
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new AutoRetryCoordinator(
       new AutoRetryPolicy({ maxRetries: 3, delaySec: 3 }),
-      [ide],
+      channel,
     );
 
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionAttached('sess_fail', 0);
 
     coordinator.observeState(makeInterruptionState('e1', 1), 1000);
@@ -174,11 +178,12 @@ describe('AutoRetryCoordinator', () => {
 
   it('allows re-checking the switch after the consecutive limit pauses auto continue', async () => {
     const ide = createMockTransport({ mode: 'ide-command', available: true });
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new AutoRetryCoordinator(
       new AutoRetryPolicy({ maxRetries: 1, delaySec: 3 }),
-      [ide],
+      channel,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionAttached('sess_re', 0);
     coordinator.observeState(makeInterruptionState('e1', 1), 0);
     await coordinator.tick({

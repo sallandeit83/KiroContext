@@ -1,11 +1,11 @@
-import type { CacheVerdict } from '../domain/models/TurnMetric';
+import type { TurnMetric } from '../domain/models/TurnMetric';
 import type {
   KeepaliveSendResult,
   KeepaliveTransportMode,
   KeepaliveTransportPort,
 } from '../domain/ports/KeepaliveTransportPort';
 import type { KeepaliveConfig, KeepalivePolicy, KeepaliveState } from '../domain/services/KeepalivePolicy';
-import { AutoSendChannel, type EnableResult } from './AutoSendChannel';
+import type { AutoSendChannel, EnableResult } from './AutoSendChannel';
 
 export interface KeepaliveTransportInfo {
   readonly mode: KeepaliveTransportMode;
@@ -44,21 +44,16 @@ export interface TurnOutcomeResult {
 }
 
 export class KeepaliveCoordinator {
-  private readonly channel: AutoSendChannel;
   private busy = false;
+  private turns: readonly TurnMetric[] = [];
+  /** Where the reply to the latest keepalive will appear in `turns`; null once the session changes. */
+  private replyIndex: number | null = null;
 
   constructor(
     private readonly policy: KeepalivePolicy,
-    autoTransports: readonly KeepaliveTransportPort[],
+    private readonly channel: AutoSendChannel,
     private readonly alertTransport: KeepaliveTransportPort,
-  ) {
-    this.channel = new AutoSendChannel(autoTransports);
-  }
-
-  async probeTransport(): Promise<KeepaliveTransportInfo> {
-    await this.channel.probe();
-    return this.getTransportInfo();
-  }
+  ) {}
 
   getTransportInfo(): KeepaliveTransportInfo {
     const active = this.channel.active ?? this.alertTransport;
@@ -92,12 +87,29 @@ export class KeepaliveCoordinator {
   }
 
   onSessionChanged(newSessionId: string | null): void {
+    if (newSessionId !== this.policy.attachedSessionId) {
+      this.turns = [];
+      this.replyIndex = null;
+    }
     this.policy.onSessionChanged(newSessionId);
   }
 
-  observeTurnVerdict(verdict: CacheVerdict): TurnOutcomeResult {
+  /** Judges a keepalive by the first turn logged after it was sent, which may arrive before the send resolves. */
+  observeTurns(turns: readonly TurnMetric[]): TurnOutcomeResult {
+    this.turns = turns;
+    // A truncated log takes the mark down with it
+    if (this.replyIndex !== null) {
+      this.replyIndex = Math.min(this.replyIndex, turns.length);
+    }
+    return this.judgeReply();
+  }
+
+  private judgeReply(): TurnOutcomeResult {
     const wasTripped = this.policy.getState().circuitTripped;
-    this.policy.observePostKeepaliveOutcome(verdict);
+    const reply = this.replyIndex === null ? undefined : this.turns[this.replyIndex];
+    if (reply) {
+      this.policy.observePostKeepaliveOutcome(reply.verdict);
+    }
     const nowState = this.policy.getState();
     return {
       circuitJustTripped: !wasTripped && nowState.circuitTripped,
@@ -124,7 +136,7 @@ export class KeepaliveCoordinator {
       circuitJustTripped: false,
       maxReachedNow: false,
     };
-    if (anchorMs === null) {
+    if (anchorMs === null || input.sessionId !== this.policy.attachedSessionId) {
       return idle;
     }
 
@@ -146,10 +158,16 @@ export class KeepaliveCoordinator {
         return { ...idle, ...alert };
       }
 
+      this.replyIndex = this.turns.length;
       const autoResult = await this.channel.send(input.sessionId, input.promptText, '未检测到可用的自动续温通道');
+      // The session was switched while sending, so the policy now describes another one
+      if (this.replyIndex === null) {
+        return { ...idle, ...alert };
+      }
       const prevState = this.policy.getState();
       if (autoResult.ok) {
         this.policy.recordSuccess(anchorMs);
+        this.judgeReply();
       } else {
         this.policy.recordFailure(anchorMs, autoResult.message);
       }

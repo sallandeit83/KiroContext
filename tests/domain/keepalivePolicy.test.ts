@@ -112,4 +112,8 @@ describe('KeepalivePolicy', () => {
     policy.updateConfig({ maxCount: 10 });
     expect(policy.getState().maxCount).toBe(5);
   });
+
+  it('falls back to the default of 2 sends for an unusable maxCount', () => {
+    expect(new KeepalivePolicy({ maxCount: Number.NaN, leadSec: 40 }).getState().maxCount).toBe(2);
+  });
 });

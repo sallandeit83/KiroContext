@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AutoSendChannel } from '../../src/application/AutoSendChannel';
 import { KeepaliveCoordinator } from '../../src/application/KeepaliveCoordinator';
+import type { TurnMetric } from '../../src/domain/models/TurnMetric';
 import type {
   KeepaliveSendResult,
   KeepaliveTransportMode,
@@ -55,13 +57,15 @@ describe('KeepaliveCoordinator', () => {
       supportsAutoSend: false,
     });
 
+    const channel = new AutoSendChannel([ide, acp]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
-      [ide, acp],
+      channel,
       alert,
     );
 
-    const probed = await coordinator.probeTransport();
+    await channel.probe();
+    const probed = coordinator.getTransportInfo();
     expect(probed.mode).toBe('acp-v3');
     expect(probed.autoSendSupported).toBe(true);
     expect(coordinator.getSnapshot().transportLabel).toBe('ACP v3 续温');
@@ -76,13 +80,14 @@ describe('KeepaliveCoordinator', () => {
       supportsAutoSend: false,
     });
 
+    const channel = new AutoSendChannel([ide, acp]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
-      [ide, acp],
+      channel,
       alert,
     );
 
-    await coordinator.probeTransport();
+    await channel.probe();
     expect(coordinator.getSnapshot().autoSendSupported).toBe(false);
 
     const enableRes = coordinator.setAutoEnabled(true);
@@ -98,12 +103,13 @@ describe('KeepaliveCoordinator', () => {
       supportsAutoSend: false,
     });
 
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 1, leadSec: 40 }),
-      [ide],
+      channel,
       alert,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionChanged('sess_1');
     coordinator.setExpiryAlertEnabled(true);
     expect(coordinator.setAutoEnabled(true).ok).toBe(true);
@@ -155,12 +161,13 @@ describe('KeepaliveCoordinator', () => {
       supportsAutoSend: false,
     });
 
+    const channel = new AutoSendChannel([ide, acp]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
-      [ide, acp],
+      channel,
       alert,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionChanged('sess_2');
     coordinator.setAutoEnabled(true);
 
@@ -196,12 +203,13 @@ describe('KeepaliveCoordinator', () => {
       supportsAutoSend: false,
     });
 
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
-      [ide],
+      channel,
       alert,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionChanged('sess_3');
     coordinator.setAutoEnabled(true);
 
@@ -212,7 +220,7 @@ describe('KeepaliveCoordinator', () => {
       promptText: 'OK',
     });
 
-    const outcome = coordinator.observeTurnVerdict('MISS');
+    const outcome = coordinator.observeTurns([{ verdict: 'MISS' } as unknown as TurnMetric]);
     expect(outcome.circuitJustTripped).toBe(true);
     expect(coordinator.getSnapshot().circuitTripped).toBe(true);
     expect(coordinator.getSnapshot().enabled).toBe(false);
@@ -229,12 +237,13 @@ describe('KeepaliveCoordinator', () => {
   it('allows re-checking the switch after the max count pauses keepalive, restarting the count', async () => {
     const ide = createMockTransport({ mode: 'ide-command', label: 'IDE', available: true });
     const alert = createMockTransport({ mode: 'alert-fallback', label: '弹窗', supportsAutoSend: false });
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 1, leadSec: 40 }),
-      [ide],
+      channel,
       alert,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionChanged('sess_re');
     coordinator.setAutoEnabled(true);
     await coordinator.tick({ sessionId: 'sess_re', remainingTtlSec: 30, lastLlmAtMs: 1000, promptText: 'OK' });
@@ -251,12 +260,13 @@ describe('KeepaliveCoordinator', () => {
     const ide = createMockTransport({ mode: 'ide-command', label: 'IDE', available: true });
     const alert = createMockTransport({ mode: 'alert-fallback', label: '弹窗', supportsAutoSend: false });
     alert.sendMock.mockImplementation(() => new Promise(() => {}));
+    const channel = new AutoSendChannel([ide]);
     const coordinator = new KeepaliveCoordinator(
       new KeepalivePolicy({ maxCount: 3, leadSec: 40 }),
-      [ide],
+      channel,
       alert,
     );
-    await coordinator.probeTransport();
+    await channel.probe();
     coordinator.onSessionChanged('sess_popup');
     coordinator.setAutoEnabled(true);
     coordinator.setExpiryAlertEnabled(true);

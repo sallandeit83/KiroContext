@@ -66,7 +66,7 @@ export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): st
     : '当前未检测到可用的自动发送通道，暂无法自动发送继续指令';
 
   const arCountTitle = ar.autoSendSupported
-    ? `连续失败已重试 ${ar.consecutiveRetries} / ${ar.maxRetries} 次（正常完成一轮或下次新中断时自动归零）；本会话累计自动重试 ${ar.totalSessionRetries} / ${ar.sessionHardLimit} 次`
+    ? `连续失败已重试 ${ar.consecutiveRetries} / ${ar.maxRetries} 次（正常完成一轮或下次新中断时自动归零）`
     : '当前未检测到可用的自动发送通道';
 
   const arAlertBanner = ar.circuitTripped

@@ -78,7 +78,7 @@ function buildEffectiveVm(vm: SidebarViewModel, nowMs: number): {
   liveRemainingSec: number;
   primaryMode: 'warm' | 'cold';
 } {
-  const liveRemainingSec = vm.ttl ? remainingTtlSec(vm.ttl.ttlSec, vm.ttl.lastLlmAtMs, Date.now()) : 0;
+  const liveRemainingSec = vm.ttl ? remainingTtlSec(vm.ttl.ttlSec, vm.ttl.lastLlmAtMs, nowMs) : 0;
   const liveActivityPhase = vm.ttl
     ? resolveLiveActivityPhase(vm.ttl.activityPhase, vm.ttl.lastActivityAtMs, nowMs)
     : 'idle';

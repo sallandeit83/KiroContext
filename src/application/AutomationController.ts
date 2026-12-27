@@ -6,6 +6,7 @@ import { AutoRetryPolicy } from '../domain/services/AutoRetryPolicy';
 import { InterruptionDetector } from '../domain/services/InterruptionDetector';
 import { KeepalivePolicy } from '../domain/services/KeepalivePolicy';
 import { AutoRetryCoordinator, type AutoRetryTickResult } from './AutoRetryCoordinator';
+import { AutoSendChannel } from './AutoSendChannel';
 import { KeepaliveCoordinator, type KeepaliveTickResult } from './KeepaliveCoordinator';
 import type { SessionMonitorState } from './MonitorActiveSessionUseCase';
 import { warningNotice, type Notice } from './Notice';
@@ -33,83 +34,69 @@ export interface AutomationTickInput {
 }
 
 export class AutomationController {
-  private readonly keepalivePolicy: KeepalivePolicy;
-  private readonly autoRetryPolicy: AutoRetryPolicy;
+  readonly keepalive: KeepaliveCoordinator;
+  readonly autoRetry: AutoRetryCoordinator;
+  private readonly channel: AutoSendChannel;
   private readonly interruptionDetector = new InterruptionDetector();
-  private keepaliveCoordinator!: KeepaliveCoordinator;
-  private autoRetryCoordinator!: AutoRetryCoordinator;
-  private observedTurnCount = 0;
 
   constructor(
     private settings: AutomationSettings,
     transports: AutomationTransports,
   ) {
-    this.keepalivePolicy = new KeepalivePolicy({
-      maxCount: settings.keepaliveMaxCount,
-      leadSec: settings.keepaliveLeadSec,
-    });
-    this.autoRetryPolicy = new AutoRetryPolicy({
-      maxRetries: settings.autoRetryMaxCount,
-      delaySec: settings.autoRetryDelaySec,
-      defaultEnabled: true,
-    });
-    this.connect(transports);
-  }
-
-  get keepalive(): KeepaliveCoordinator {
-    return this.keepaliveCoordinator;
-  }
-
-  get autoRetry(): AutoRetryCoordinator {
-    return this.autoRetryCoordinator;
+    this.channel = new AutoSendChannel(transports.auto);
+    this.keepalive = new KeepaliveCoordinator(
+      new KeepalivePolicy({ maxCount: settings.keepaliveMaxCount, leadSec: settings.keepaliveLeadSec }),
+      this.channel,
+      transports.alert,
+    );
+    this.autoRetry = new AutoRetryCoordinator(
+      new AutoRetryPolicy({
+        maxRetries: settings.autoRetryMaxCount,
+        delaySec: settings.autoRetryDelaySec,
+        defaultEnabled: true,
+      }),
+      this.channel,
+    );
   }
 
   get prompts(): { readonly keepalive: string; readonly autoRetry: string } {
     return { keepalive: this.settings.keepalivePromptText, autoRetry: this.settings.autoRetryPromptText };
   }
 
-  /** Applies changed settings; policy state (counts, switches) survives. */
-  reconfigure(settings: AutomationSettings, transports: AutomationTransports): void {
+  /** Applies changed settings; counts, switches and an in-flight send survive. */
+  reconfigure(settings: AutomationSettings, autoTransports: AutomationTransports['auto']): void {
     this.settings = settings;
-    this.connect(transports);
-    this.keepaliveCoordinator.updateConfig({
+    this.channel.use(autoTransports);
+    this.keepalive.updateConfig({
       leadSec: settings.keepaliveLeadSec,
       maxCount: settings.keepaliveMaxCount,
     });
-    this.autoRetryCoordinator.updateConfig({
+    this.autoRetry.updateConfig({
       maxRetries: settings.autoRetryMaxCount,
       delaySec: settings.autoRetryDelaySec,
     });
   }
 
-  async probe(): Promise<void> {
-    await Promise.all([
-      this.keepaliveCoordinator.probeTransport(),
-      this.autoRetryCoordinator.probeTransport(),
-    ]);
+  probe(): Promise<void> {
+    return this.channel.probe();
   }
 
   /** `eventCount` arms auto-continue after the history, so old errors never trigger it. */
   onSessionAttached(sessionId: string | null, eventCount = 0): void {
-    this.observedTurnCount = 0;
-    this.keepaliveCoordinator.onSessionChanged(sessionId);
-    this.autoRetryCoordinator.onSessionAttached(sessionId, eventCount);
+    this.keepalive.onSessionChanged(sessionId);
+    this.autoRetry.onSessionAttached(sessionId, eventCount);
   }
 
   /** Feeds newly evaluated session data to the circuit breakers and the retry scheduler. */
   observe(turns: readonly TurnMetric[], events: readonly ParsedSessionEvent[]): Notice[] {
     const notices: Notice[] = [];
 
-    // If a new LLM step completed after a keepalive, feed its verdict to the circuit breaker
-    if (turns.length > this.observedTurnCount) {
-      const outcome = this.keepaliveCoordinator.observeTurnVerdict(turns[turns.length - 1]!.verdict);
-      this.observedTurnCount = turns.length;
-      if (outcome.circuitJustTripped) {
-        notices.push(warningNotice('error', outcome.tripReason ?? '续温后仍观测到冷失效，断路器已熔断停用'));
-      }
+    const outcome = this.keepalive.observeTurns(turns);
+    if (outcome.circuitJustTripped) {
+      notices.push(warningNotice('error', outcome.tripReason ?? '续温后仍观测到冷失效，断路器已熔断停用'));
     }
 
-    const retry = this.autoRetryCoordinator.observeState(
+    const retry = this.autoRetry.observeState(
       this.interruptionDetector.detect(events),
       Date.now(),
     );
@@ -118,7 +105,7 @@ export class AutomationController {
     } else if (retry.limitReachedNow) {
       notices.push(warningNotice('warn', retry.pauseReason ?? '连续重试已达上限，已自动暂停'));
     } else if (retry.scheduledNow) {
-      const pending = this.autoRetryCoordinator.getSnapshot().pendingRetry;
+      const pending = this.autoRetry.getSnapshot().pendingRetry;
       if (pending) {
         notices.push({
           level: 'warn',
@@ -141,7 +128,7 @@ export class AutomationController {
       return false;
     }
 
-    const retry = await this.autoRetryCoordinator.tick({
+    const retry = await this.autoRetry.tick({
       sessionId,
       promptText: this.settings.autoRetryPromptText,
       nowMs,
@@ -154,19 +141,19 @@ export class AutomationController {
     }
 
     // Mutual exclusion: never send keepalive "OK" while session is failed or awaiting auto-retry
-    const retryState = this.autoRetryCoordinator.getSnapshot();
+    const retryState = this.autoRetry.getSnapshot();
     const anchorMs = activity.effectiveLastLlmAtMs;
     if (
       retryState.pendingRetry !== null ||
       retryState.activeInterruption !== null ||
       input.sessionStatus === 'failed' ||
-      this.autoRetryCoordinator.isSending ||
+      this.autoRetry.isSending ||
       anchorMs === null
     ) {
       return false;
     }
 
-    const result = await this.keepaliveCoordinator.tick({
+    const result = await this.keepalive.tick({
       sessionId,
       remainingTtlSec: monitor.ttlWindow.remainingSecAt(anchorMs, nowMs),
       lastLlmAtMs: anchorMs,
@@ -182,21 +169,9 @@ export class AutomationController {
     return result.alertTriggered || result.autoTriggered;
   }
 
-  private connect(transports: AutomationTransports): void {
-    this.keepaliveCoordinator = new KeepaliveCoordinator(
-      this.keepalivePolicy,
-      transports.auto,
-      transports.alert,
-    );
-    this.autoRetryCoordinator = new AutoRetryCoordinator(this.autoRetryPolicy, transports.auto);
-  }
-
   private describeRetry(retry: AutoRetryTickResult): Notice {
-    const state = this.autoRetryCoordinator.getSnapshot();
+    const state = this.autoRetry.getSnapshot();
     if (retry.sendResult!.ok) {
-      if (retry.hardLimitTripped) {
-        return warningNotice('warn', state.tripReason ?? '本会话累计自动重试已达安全上限，已熔断停用');
-      }
       const attempt = retry.attemptNumber ?? state.consecutiveRetries;
       return {
         level: 'info',
@@ -213,6 +188,10 @@ export class AutomationController {
     if (!result.autoTriggered || !result.autoResult) {
       return null;
     }
+    if (result.circuitJustTripped) {
+      const reason = this.keepalive.getSnapshot().tripReason;
+      return warningNotice('error', reason ?? '连续续温失败，断路器已熔断停用');
+    }
     if (result.autoResult.ok) {
       if (!result.maxReachedNow) {
         return { level: 'info', text: result.autoResult.message };
@@ -225,10 +204,6 @@ export class AutomationController {
           text: 'KiroContext：已达到本会话最大续温次数上限，自动保活已自动停用。',
         },
       };
-    }
-    if (result.circuitJustTripped) {
-      const reason = this.keepaliveCoordinator.getSnapshot().tripReason;
-      return warningNotice('error', reason ?? '连续续温失败，断路器已熔断停用');
     }
     return { level: 'warn', text: result.autoResult.message };
   }

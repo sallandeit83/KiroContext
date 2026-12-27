@@ -77,7 +77,7 @@ async function secondTick(atSec: number): Promise<void> {
   await settle();
 }
 
-async function start(): Promise<void> {
+async function launch(): Promise<void> {
   const memento = new Map<string, unknown>();
   const context = {
     extensionPath: join(root, 'ext'),
@@ -111,8 +111,19 @@ async function start(): Promise<void> {
     onDidDispose: () => {},
     show: () => {},
   });
+}
+
+async function start(): Promise<void> {
+  await launch();
   await until(() => state()?.mcpStatus.runtimeSource !== undefined, 'initial refresh');
   await settle();
+}
+
+/** Makes the next write to extension storage fail, which fails the refresh that triggers it. */
+function failNextStorageWrite(): void {
+  const failure = Promise.reject(new Error('storage busy'));
+  failure.catch(() => {});
+  holdNextMementoWrite = failure;
 }
 
 beforeEach(() => {
@@ -378,5 +389,26 @@ describe('extension host behaviour', () => {
     appendFileSync(messagesPath('sess_beta'), usage(-5, 30, 14));
     await vi.advanceTimersByTimeAsync(1000);
     await until(() => state().contextPct === 14, 'beta keeps being watched');
+  });
+
+  it('keeps monitoring when the very first refresh fails', async () => {
+    failNextStorageWrite();
+    await launch();
+    await settle(250);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    await until(() => state()?.hasSession === true, 'attached by the periodic scan');
+  });
+
+  it('reports a failed refresh requested from the sidebar', async () => {
+    await start();
+    writeSessions([{ id: 'sess_beta', modifiedSec: -1 }]);
+    writeFileSync(messagesPath('sess_beta'), conversation('beta', 5));
+    failNextStorageWrite();
+
+    send({ type: 'refresh' });
+    await until(() => toasts().some((t) => t.includes('操作失败')), 'error shown');
+
+    expect(toasts()).not.toContain('已刷新会话状态');
   });
 });

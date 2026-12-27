@@ -1,8 +1,5 @@
 import type { LlmActivityPhase } from '../domain/models/TurnMetric';
-import type {
-  KeepaliveSendResult,
-  KeepaliveTransportPort,
-} from '../domain/ports/KeepaliveTransportPort';
+import type { KeepaliveSendResult } from '../domain/ports/KeepaliveTransportPort';
 import {
   IDLE_OBSERVATION,
   type AutoRetryConfig,
@@ -11,7 +8,7 @@ import {
   type AutoRetryState,
 } from '../domain/services/AutoRetryPolicy';
 import type { SessionInterruptionState } from '../domain/services/InterruptionDetector';
-import { AutoSendChannel, type EnableResult } from './AutoSendChannel';
+import type { AutoSendChannel, EnableResult } from './AutoSendChannel';
 
 export interface AutoRetrySnapshot extends AutoRetryState {
   readonly autoSendSupported: boolean;
@@ -30,30 +27,20 @@ export interface AutoRetryTickResult {
   readonly sendResult?: KeepaliveSendResult;
   readonly attemptNumber?: number;
   readonly circuitJustTripped: boolean;
-  readonly hardLimitTripped: boolean;
 }
 
 const IDLE_TICK: AutoRetryTickResult = {
   triggered: false,
   circuitJustTripped: false,
-  hardLimitTripped: false,
 };
 
 export class AutoRetryCoordinator {
-  private readonly channel: AutoSendChannel;
   private busy = false;
 
   constructor(
     private readonly policy: AutoRetryPolicy,
-    autoTransports: readonly KeepaliveTransportPort[],
-  ) {
-    this.channel = new AutoSendChannel(autoTransports);
-  }
-
-  async probeTransport(): Promise<boolean> {
-    await this.channel.probe();
-    return this.channel.active !== null;
-  }
+    private readonly channel: AutoSendChannel,
+  ) {}
 
   get isSending(): boolean {
     return this.busy;
@@ -102,7 +89,8 @@ export class AutoRetryCoordinator {
       this.busy ||
       input.livePhase !== 'idle' ||
       input.sessionStatus === 'waiting_on_user' ||
-      !this.channel.active
+      !this.channel.active ||
+      input.sessionId !== this.policy.attachedSessionId
     ) {
       return IDLE_TICK;
     }
@@ -119,17 +107,17 @@ export class AutoRetryCoordinator {
         input.promptText,
         '未检测到可用的自动发送通道',
       );
+      // The session was switched while sending, so the policy now describes another one
+      if (input.sessionId !== this.policy.attachedSessionId) {
+        return IDLE_TICK;
+      }
       const attempt = { triggered: true, sendResult, attemptNumber: plan.attemptNumber };
       if (sendResult.ok) {
-        const outcome = this.policy.recordSendSuccess(plan.interruptionId);
-        return {
-          ...attempt,
-          circuitJustTripped: outcome.hardLimitTripped,
-          hardLimitTripped: outcome.hardLimitTripped,
-        };
+        this.policy.recordSendSuccess(plan.interruptionId);
+        return { ...attempt, circuitJustTripped: false };
       }
       const { circuitJustTripped } = this.policy.recordSendFailure(plan.interruptionId, sendResult.message);
-      return { ...attempt, circuitJustTripped, hardLimitTripped: false };
+      return { ...attempt, circuitJustTripped };
     } finally {
       this.busy = false;
     }

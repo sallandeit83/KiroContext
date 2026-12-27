@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
+import { isRecord } from '../../domain/jsonGuards';
 import type { HostToWebviewMessage, WebviewToHostMessage } from './WebviewProtocol';
 
 export class KiroContextViewProvider implements vscode.WebviewViewProvider {
@@ -21,7 +22,7 @@ export class KiroContextViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this.buildHtml(webviewView.webview);
 
     webviewView.webview.onDidReceiveMessage((raw: unknown) => {
-      if (typeof raw === 'object' && raw !== null && 'type' in raw) {
+      if (isRecord(raw) && Object.hasOwn(raw, 'type')) {
         this.onMessage(raw as WebviewToHostMessage);
       }
     });

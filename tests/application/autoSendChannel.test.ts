@@ -67,4 +67,15 @@ describe('AutoSendChannel', () => {
     expect(channel.active).toBeNull();
     expect(ide.send).not.toHaveBeenCalled();
   });
+
+  it('keeps reporting the working transport while probing again', async () => {
+    const ide = transport('ide-command', 'ok');
+    const channel = new AutoSendChannel([ide]);
+    await channel.probe();
+
+    const again = channel.probe();
+
+    expect(channel.active).toBe(ide);
+    await again;
+  });
 });

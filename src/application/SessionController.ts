@@ -165,7 +165,8 @@ export class SessionController {
         await job();
       }
     });
-    this.tail = run.catch(() => undefined);
+    // Logged here because timers and file events do not await the result
+    this.tail = run.catch((error: unknown) => console.warn('[KiroContext] 会话刷新失败', error));
     return run;
   }
 

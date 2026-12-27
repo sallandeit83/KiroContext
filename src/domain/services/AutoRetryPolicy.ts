@@ -7,7 +7,6 @@ export interface AutoRetryConfig {
   readonly maxRetries: number;
   readonly delaySec: number;
   readonly defaultEnabled?: boolean;
-  readonly sessionHardLimit?: number;
 }
 
 export interface PendingRetryPlan {
@@ -24,8 +23,6 @@ export interface AutoRetryState {
   readonly enabled: boolean;
   readonly consecutiveRetries: number;
   readonly maxRetries: number;
-  readonly totalSessionRetries: number;
-  readonly sessionHardLimit: number;
   readonly delaySec: number;
   readonly circuitTripped: boolean;
   readonly tripReason: string | null;
@@ -63,19 +60,16 @@ export const IDLE_OBSERVATION: AutoRetryObserveResult = {
 
 const MIN_THROTTLE_DELAY_SEC = 15;
 const MAX_BACKOFF_DELAY_SEC = 60;
-const DEFAULT_SESSION_HARD_LIMIT = 20;
 
 export class AutoRetryPolicy {
   private enabled: boolean;
   private defaultEnabled: boolean;
   private maxRetries: number;
   private delaySec: number;
-  private sessionHardLimit: number;
 
   private sessionId: string | null = null;
   private armedEventIndex = 0;
   private consecutiveRetries = 0;
-  private totalSessionRetries = 0;
   private consecutiveTransportFailures = 0;
   private circuitTripped = false;
   private tripReason: string | null = null;
@@ -91,7 +85,6 @@ export class AutoRetryPolicy {
     this.delaySec = this.clampDelaySec(config.delaySec);
     this.defaultEnabled = config.defaultEnabled ?? true;
     this.enabled = this.defaultEnabled;
-    this.sessionHardLimit = this.clampHardLimit(config.sessionHardLimit ?? DEFAULT_SESSION_HARD_LIMIT);
   }
 
   private clampMaxRetries(n: number): number {
@@ -100,10 +93,6 @@ export class AutoRetryPolicy {
 
   private clampDelaySec(n: number): number {
     return Math.min(60, Math.max(3, Math.round(Number.isFinite(n) ? n : 5)));
-  }
-
-  private clampHardLimit(n: number): number {
-    return Math.min(100, Math.max(1, Math.round(Number.isFinite(n) ? n : DEFAULT_SESSION_HARD_LIMIT)));
   }
 
   updateConfig(config: Partial<AutoRetryConfig>): void {
@@ -121,9 +110,10 @@ export class AutoRetryPolicy {
     if (config.defaultEnabled !== undefined) {
       this.defaultEnabled = config.defaultEnabled;
     }
-    if (config.sessionHardLimit !== undefined) {
-      this.sessionHardLimit = this.clampHardLimit(config.sessionHardLimit);
-    }
+  }
+
+  get attachedSessionId(): string | null {
+    return this.sessionId;
   }
 
   onSessionAttached(newSessionId: string | null, currentEventCount = 0): void {
@@ -150,11 +140,7 @@ export class AutoRetryPolicy {
       return true;
     }
     this.manuallyDisabled = false;
-    if (
-      this.circuitTripped ||
-      this.consecutiveRetries >= this.maxRetries ||
-      this.totalSessionRetries >= this.sessionHardLimit
-    ) {
+    if (this.circuitTripped || this.consecutiveRetries >= this.maxRetries) {
       this.clearFailures();
     }
     if (currentEventCount !== undefined) {
@@ -167,7 +153,6 @@ export class AutoRetryPolicy {
 
   private clearFailures(): void {
     this.consecutiveRetries = 0;
-    this.totalSessionRetries = 0;
     this.consecutiveTransportFailures = 0;
     this.circuitTripped = false;
     this.tripReason = null;
@@ -184,6 +169,8 @@ export class AutoRetryPolicy {
 
   observe(state: SessionInterruptionState, nowMs: number): AutoRetryObserveResult {
     this.activeInterruption = state.activeInterruption;
+    // A truncated or replaced log takes the watermark down with it
+    this.armedEventIndex = Math.min(this.armedEventIndex, state.eventCount);
 
     // A normal completed turn resets consecutive failure counter and restores auto-paused state
     if (
@@ -200,9 +187,6 @@ export class AutoRetryPolicy {
         this.circuitTripped = false;
         this.tripReason = null;
         this.consecutiveTransportFailures = 0;
-        if (this.totalSessionRetries >= this.sessionHardLimit) {
-          this.totalSessionRetries = 0;
-        }
         this.enabled = this.defaultEnabled;
       }
     }
@@ -253,16 +237,6 @@ export class AutoRetryPolicy {
       return { ...IDLE_OBSERVATION, limitReachedNow: true, pauseReason: this.pauseReason };
     }
 
-    // Session hard limit reached -> circuit trip
-    if (this.totalSessionRetries >= this.sessionHardLimit) {
-      this.handledInterruptionIds.add(interruption.id);
-      this.circuitTripped = true;
-      this.enabled = false;
-      this.pendingRetry = null;
-      this.tripReason = `本会话累计自动重试已达安全上限（${this.sessionHardLimit} 次），已熔断停用`;
-      return { ...IDLE_OBSERVATION, circuitJustTripped: true, tripReason: this.tripReason };
-    }
-
     const baseDelay =
       interruption.category === 'retryable_throttle'
         ? Math.max(this.delaySec, MIN_THROTTLE_DELAY_SEC)
@@ -301,21 +275,11 @@ export class AutoRetryPolicy {
     return { shouldTrigger: true, reason: 'trigger', plan: this.pendingRetry };
   }
 
-  recordSendSuccess(interruptionId: string): { readonly hardLimitTripped: boolean } {
+  recordSendSuccess(interruptionId: string): void {
     this.handledInterruptionIds.add(interruptionId);
     this.pendingRetry = null;
     this.consecutiveRetries += 1;
-    this.totalSessionRetries += 1;
     this.consecutiveTransportFailures = 0;
-
-    if (this.totalSessionRetries >= this.sessionHardLimit) {
-      this.circuitTripped = true;
-      this.enabled = false;
-      this.tripReason = `本会话累计自动重试已达安全上限（${this.sessionHardLimit} 次），已熔断停用`;
-      return { hardLimitTripped: true };
-    }
-
-    return { hardLimitTripped: false };
   }
 
   recordSendFailure(interruptionId: string, reason: string): { readonly circuitJustTripped: boolean } {
@@ -336,8 +300,6 @@ export class AutoRetryPolicy {
       enabled: this.enabled,
       consecutiveRetries: this.consecutiveRetries,
       maxRetries: this.maxRetries,
-      totalSessionRetries: this.totalSessionRetries,
-      sessionHardLimit: this.sessionHardLimit,
       delaySec: this.delaySec,
       circuitTripped: this.circuitTripped,
       tripReason: this.tripReason,

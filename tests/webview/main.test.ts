@@ -83,7 +83,7 @@ function viewModel(hasSession = true): unknown {
       transportLabel: '', transportHint: '', promptText: 'ok',
     },
     autoRetry: {
-      enabled: true, consecutiveRetries: 0, maxRetries: 3, totalSessionRetries: 0, sessionHardLimit: 20,
+      enabled: true, consecutiveRetries: 0, maxRetries: 3,
       delaySec: 5, circuitTripped: false, tripReason: null, pauseReason: null, activeInterruption: null,
       pendingRetry: { errorLabel: 'net', message: 'm', attemptNumber: 1, scheduledAtMs: Date.now() + 5000 },
       autoSendSupported: true, promptText: 'continue',

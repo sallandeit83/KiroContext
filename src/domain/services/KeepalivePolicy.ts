@@ -49,7 +49,7 @@ export class KeepalivePolicy {
   }
 
   private clampMaxCount(n: number): number {
-    return Math.min(5, Math.max(1, Math.round(Number.isFinite(n) ? n : 3)));
+    return Math.min(5, Math.max(1, Math.round(Number.isFinite(n) ? n : 2)));
   }
 
   private clampLeadSec(n: number): number {
@@ -77,6 +77,10 @@ export class KeepalivePolicy {
 
   setExpiryAlertEnabled(enabled: boolean): void {
     this.expiryAlertEnabled = enabled;
+  }
+
+  get attachedSessionId(): string | null {
+    return this.sessionId;
   }
 
   onSessionChanged(newSessionId: string | null): void {
