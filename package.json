@@ -2,7 +2,7 @@
   "name": "kiro-context",
   "displayName": "Kiro Context",
   "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "kiro-context-local",
   "license": "MIT",
   "engines": {
