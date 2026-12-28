@@ -2,9 +2,25 @@
   "name": "kiro-context",
   "displayName": "Kiro Context",
   "description": "Kiro IDE 上下文与提示词缓存监控、保活与双模式交接侧边栏扩展",
-  "version": "0.1.7",
-  "publisher": "kiro-context-local",
+  "version": "0.1.8",
+  "publisher": "sallandeit83",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sallandeit83/KiroContext.git"
+  },
+  "homepage": "https://github.com/sallandeit83/KiroContext#readme",
+  "bugs": {
+    "url": "https://github.com/sallandeit83/KiroContext/issues"
+  },
+  "keywords": [
+    "kiro",
+    "prompt-cache",
+    "context-monitor",
+    "keepalive",
+    "handoff",
+    "mcp"
+  ],
   "engines": {
     "vscode": "^1.95.0"
   },
@@ -54,6 +70,10 @@
       {
         "command": "kiroContext.configureMcp",
         "title": "Kiro Context: 一键配置 Context-Care MCP"
+      },
+      {
+        "command": "kiroContext.checkForUpdates",
+        "title": "Kiro Context: 检查更新"
       }
     ],
     "configuration": {
@@ -120,6 +140,11 @@
           "type": "string",
           "default": "continue",
           "description": "检测到会话异常中断后自动发送的继续指令文本"
+        },
+        "kiroContext.autoCheckUpdate": {
+          "type": "boolean",
+          "default": true,
+          "description": "启动后自动检查 GitHub Releases 新版本（每 24 小时最多检查一次）"
         }
       }
     }
@@ -129,7 +154,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build.mjs",
-    "package": "node scripts/build.mjs && npx @vscode/vsce package --allow-missing-repository --no-rewrite-relative-links"
+    "package": "node scripts/build.mjs && npx @vscode/vsce package --no-rewrite-relative-links"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

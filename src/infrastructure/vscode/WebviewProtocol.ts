@@ -59,6 +59,11 @@ export interface SidebarViewModel {
     readonly coldMaxChars: number;
   };
   readonly mcpStatus: AgyDartStatusSnapshot;
+  readonly updateInfo?: {
+    readonly currentVersion: string;
+    readonly latestVersion: string;
+    readonly releaseUrl: string;
+  };
 }
 
 export type HostToWebviewMessage =
@@ -90,4 +95,6 @@ export type WebviewToHostMessage =
   | { readonly type: 'copyColdHandoff' }
   | { readonly type: 'requestColdPreview' }
   | { readonly type: 'configureMcp' }
-  | { readonly type: 'openSteering' };
+  | { readonly type: 'openSteering' }
+  | { readonly type: 'checkForUpdates' }
+  | { readonly type: 'installUpdate' };

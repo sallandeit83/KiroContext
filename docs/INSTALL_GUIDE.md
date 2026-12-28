@@ -9,7 +9,7 @@
 - **Kiro IDE**：底层 VS Code 版本需满足 `^1.95.0`（已在 Kiro `v1.6.8` 实测通过）。
 - **Node.js 运行时**（用于 Context-Care MCP）：`fast` 需 Node.js `20+`，`context` 需 Node.js `22.16+` / `24+`（内置 `node:sqlite`，**无需预先安装 Antigravity 或 `agy-dart`**）。
 - **安装包（`.vsix`）**：
-  - **直接使用现成包**：项目根目录已提供打包好的 `kiro-context-0.1.3.vsix`（版本号以实际文件名为准）。
+  - **推荐：从 GitHub Releases 下载**：前往 [Releases 页面](https://github.com/sallandeit83/KiroContext/releases/latest) 下载最新的 `kiro-context-<version>.vsix`。
   - **自行从源码打包**（可选，需 Node.js 20+）：
     ```powershell
     npm install
@@ -104,8 +104,13 @@ kiro --install-extension .\kiro-context-0.1.3.vsix --force
 
 ## 五、升级与卸载
 
-### 升级到新版本
-1. 获取新版本 `.vsix` 文件（或拉取最新代码后运行 `npm run package` 重新打包）。
+### 方式一：插件内一键自动更新（推荐）
+1. 插件默认开启 `kiroContext.autoCheckUpdate`，启动后每天自动检查一次 GitHub 新版本；也可随时点击侧边栏顶部的 **检查更新** 按钮，或在命令面板运行 `Kiro Context: 检查更新`。
+2. 发现新版本后，在弹窗或侧边栏提示条中点击 **立即更新**，插件会自动下载并校验 `.vsix` 安装包并完成安装。
+3. 安装完成后点击提示中的 **立即重载** 即可生效。
+
+### 方式二：手动安装新版本 `.vsix`
+1. 从 GitHub Releases 下载新版本 `.vsix` 文件（或拉取最新代码后运行 `npm run package` 重新打包）。
 2. 直接重复「方式一（从 VSIX 安装）」或执行命令行覆盖安装：
    ```powershell
    kiro --install-extension .\kiro-context-<新版本>.vsix --force
@@ -116,7 +121,7 @@ kiro --install-extension .\kiro-context-0.1.3.vsix --force
 - **图形界面**：打开 **Extensions（扩展）** 面板，搜索 `Kiro Context`，点击 **Uninstall（卸载）** 并重载窗口。
 - **命令行**：
   ```powershell
-  kiro --uninstall-extension kiro-context-local.kiro-context
+  kiro --uninstall-extension sallandeit83.kiro-context
   ```
 
 ---

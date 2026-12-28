@@ -18,6 +18,7 @@ export interface SidebarViewModelInput {
   readonly autoRetry: AutoRetrySnapshot;
   readonly prompts: { readonly keepalive: string; readonly autoRetry: string };
   readonly mcpStatus: AgyDartStatusSnapshot;
+  readonly updateInfo?: SidebarViewModel['updateInfo'];
   readonly nowMs: number;
 }
 
@@ -36,6 +37,7 @@ export function buildSidebarViewModel(input: SidebarViewModelInput): SidebarView
     keepalive: { ...input.keepalive, promptText: input.prompts.keepalive },
     autoRetry: { ...input.autoRetry, promptText: input.prompts.autoRetry },
     mcpStatus: { ...input.mcpStatus, savings: active?.toolSavings },
+    updateInfo: input.updateInfo,
   };
 
   if (!active || !coldStats) {

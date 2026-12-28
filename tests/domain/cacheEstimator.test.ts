@@ -310,7 +310,7 @@ describe('CacheEstimator', () => {
     expect(report.firstContextPct).toBeCloseTo(3.75, 2);
   });
 
-  it('marks non-sonnet-5.5/opus-5.5 models as estimated and excludes their steps from TTL calibration', () => {
+  it('marks non-calibrated models as estimated and excludes their steps from TTL calibration', () => {
     const t0 = Date.parse('2026-12-03T06:00:00.000Z');
     const events: ParsedSessionEvent[] = [
       { type: 'credit_split', timestampMs: t0, main: 1.0, delegated: 0, auxiliary: 0 },
@@ -324,6 +324,121 @@ describe('CacheEstimator', () => {
 
     expect(report.kpi.isEstimated).toBe(true);
     expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
+  });
+
+  it('calibrates claude-sonnet-5.6 (including qdev:: prefix) with 1:10.5 pricing, handles large-delta HIT and TTL MISS', () => {
+    const t0 = Date.parse('2026-12-28T01:00:00.000Z');
+    // sonnet-5.6 empirical profile: wWarm=0.0142, wCold=0.1489, wDeltaPct=0.2837, wOut=0.083, 1M window
+    const events: ParsedSessionEvent[] = [
+      // Step 1 (COLD): 20.12% ctx, ~2.996 cr
+      { type: 'credit_split', timestampMs: t0, main: 2.996, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 20.12 },
+
+      // Step 2 (HIT with large delta input +13.673%, empirical S1-T6): 45s later, dCr = 4.1631
+      // warm(20.12 * 0.0142 = 0.2857) + delta(13.673 * 0.2837 = 3.8790) = 4.1647 -> HIT
+      {
+        type: 'assistant',
+        timestampMs: t0 + 44_000,
+        operationType: 'Say',
+        content: 'ok',
+        chars: 2,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 45_000, main: 7.1591, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 45_005, usagePercentage: 33.793 },
+
+      // Step 3 (MISS after 330s TTL expiry): prev=33.793%, dPct=0, dCr = 33.793 * 0.1489 = 5.0318
+      {
+        type: 'assistant',
+        timestampMs: t0 + 374_000,
+        operationType: 'Say',
+        content: 'ok',
+        chars: 2,
+        cjkChars: 0,
+      },
+      { type: 'credit_split', timestampMs: t0 + 375_000, main: 12.1909, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 375_005, usagePercentage: 33.793 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('qdev::claude-sonnet-5.6', events);
+
+    expect(report.modelId).toBe('claude-sonnet-5.6');
+    expect(report.contextWindowTokens).toBe(1_000_000);
+    expect(report.defaultTtlSec).toBe(300);
+    expect(report.kpi.isEstimated).toBe(false);
+    expect(report.kpi.pricingBasis.wWarm).toBeCloseTo(0.0142, 4);
+    expect(report.kpi.pricingBasis.wCold).toBeCloseTo(0.1489, 4);
+    expect(report.kpi.pricingBasis.coldToWarmMultiplier).toBeCloseTo(10.49, 2);
+    expect(report.kpi.pricingBasis.singleHitSavingsPercent).toBeCloseTo(90.5, 1);
+
+    expect(report.turns).toHaveLength(3);
+    expect(report.turns[0]?.verdict).toBe('COLD');
+    expect(report.turns[1]?.verdict).toBe('HIT');
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(true);
+    expect(report.turns[2]?.verdict).toBe('MISS');
+    expect(report.turns[2]?.missCause).toBe('ttl_idle_expiry');
+    expect(report.turns[2]?.isCalibrationCandidate).toBe(true);
+
+    expect(report.kpi.estimatedSavedCredits).toBeCloseTo((0.1489 - 0.0142) * 20.12, 2);
+    expect(report.kpi.refillWasteCredits).toBeCloseTo((0.1489 - 0.0142) * 33.793, 2);
+  });
+
+  it('switches per-step pricing slope when transitioning between claude-sonnet-5.5 and claude-sonnet-5.6 mid-session', () => {
+    const t0 = Date.parse('2026-12-28T02:00:00.000Z');
+    const events: ParsedSessionEvent[] = [
+      // Step 1 (COLD) on sonnet-5.5 (20% -> ~1.59 cr)
+      {
+        type: 'assistant',
+        timestampMs: t0 - 1_000,
+        operationType: 'Reasoning',
+        content: 'r1',
+        chars: 2,
+        cjkChars: 0,
+        reasoningModelId: 'claude-sonnet-5.5',
+      },
+      { type: 'credit_split', timestampMs: t0, main: 1.59, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 5, usagePercentage: 20.0 },
+
+      // Step 2 (MISS after 30s due to switching to sonnet-5.6: 20% * 0.1489 = 2.978 cr)
+      {
+        type: 'assistant',
+        timestampMs: t0 + 29_000,
+        operationType: 'Reasoning',
+        content: 'r2',
+        chars: 2,
+        cjkChars: 0,
+        reasoningModelId: 'claude-sonnet-5.6',
+      },
+      { type: 'credit_split', timestampMs: t0 + 30_000, main: 4.568, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 30_005, usagePercentage: 20.0 },
+
+      // Step 3 (HIT on sonnet-5.6 25s later: 20% * 0.0142 = 0.284 cr)
+      {
+        type: 'assistant',
+        timestampMs: t0 + 54_000,
+        operationType: 'Reasoning',
+        content: 'r3',
+        chars: 2,
+        cjkChars: 0,
+        reasoningModelId: 'claude-sonnet-5.6',
+      },
+      { type: 'credit_split', timestampMs: t0 + 55_000, main: 4.852, delegated: 0, auxiliary: 0 },
+      { type: 'context_usage', timestampMs: t0 + 55_005, usagePercentage: 20.0 },
+    ];
+
+    const estimator = new CacheEstimator();
+    const report = estimator.evaluate('claude-sonnet-5.6', events);
+
+    expect(report.turns).toHaveLength(3);
+    expect(report.turns[1]?.verdict).toBe('MISS');
+    expect(report.turns[1]?.missCause).toBe('model_switch');
+    expect(report.turns[1]?.isCalibrationCandidate).toBe(false);
+    expect(report.turns[1]?.refillWasteCredit).toBeCloseTo((0.1489 - 0.0142) * 20.0, 2);
+
+    expect(report.turns[2]?.verdict).toBe('HIT');
+    expect(report.turns[2]?.isCalibrationCandidate).toBe(true);
+    expect(report.turns[2]?.estimatedSavedCredit).toBeCloseTo((0.1489 - 0.0142) * 20.0, 2);
   });
 
   it('excludes model thinking/generation duration from calibrationGapSec using request trigger timestamp', () => {

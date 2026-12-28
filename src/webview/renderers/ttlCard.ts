@@ -90,7 +90,7 @@ export function renderTtlCard(vm: SidebarViewModel, liveRemainingSec: number): s
       <div class="kc-kpi-sub">Kiro 实际计费</div>
     </div>
   </div>
-  <div class="kc-subline">仅 Sonnet 5.5 / Opus 5.5 支持精确缓存估算，当前模型已隐藏估算指标</div>`;
+  <div class="kc-subline">仅 Sonnet 5.6 / Sonnet 5.5 / Opus 5.5 支持精确缓存估算，当前模型已隐藏估算指标</div>`;
 
   return `
 <section class="kc-card">

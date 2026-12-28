@@ -1,6 +1,9 @@
 .vscode/**
 .vscode-test/**
 .agents/**
+.kiro/**
+.github/**
+githubInfo.txt
 ppt/**
 projects/**
 src/**

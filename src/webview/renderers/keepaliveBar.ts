@@ -49,7 +49,9 @@ export function renderKeepaliveBar(vm: SidebarViewModel, nowMs = Date.now()): st
           const singleKaCr = Math.max(0, pricing.wWarm * vm.contextPct);
           const singleColdCr = Math.max(0, pricing.wCold * vm.contextPct);
           const singleNetWasteCr = Math.max(0, singleColdCr - singleKaCr);
-          const costTitle = `单次保活约 ~${singleKaCr.toFixed(2)} cr，缓存失效重填约 ~${singleColdCr.toFixed(2)} cr（净多花 ~${singleNetWasteCr.toFixed(2)} cr）；连续保活超过 2 次接近回本点。自动保活通过 Kiro 原生命令发送，且仅在会话空闲时触发。`;
+          const breakEvenCount =
+            singleKaCr > 0 ? Math.max(1, Math.floor(singleNetWasteCr / singleKaCr)) : 2;
+          const costTitle = `单次保活约 ~${singleKaCr.toFixed(2)} cr，缓存失效重填约 ~${singleColdCr.toFixed(2)} cr（净多花 ~${singleNetWasteCr.toFixed(2)} cr）；连续保活超过 ${breakEvenCount} 次接近回本点。自动保活通过 Kiro 原生命令发送，且仅在会话空闲时触发。`;
           return `<div class="kc-subline kc-has-tooltip" title="${escapeHtml(costTitle)}">单次保活 ~${singleKaCr.toFixed(2)} cr · 失效重填 ~${singleColdCr.toFixed(2)} cr</div>`;
         })()
       : '';

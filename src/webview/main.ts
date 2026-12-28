@@ -60,14 +60,23 @@ function renderTopBar(vm: SidebarViewModel): string {
        </div>`
     : `<div class="kc-session-meta kc-muted">当前工作区未检测到 Kiro 会话</div>`;
 
+  const updateBannerHtml = vm.updateInfo
+    ? `<div class="kc-update-banner">
+         <span class="kc-update-text">发现新版本 v${escapeHtml(vm.updateInfo.latestVersion)}</span>
+         <button id="kc-install-update" class="kc-btn kc-btn-primary kc-btn-xs" type="button" title="从 GitHub 下载并安装 v${escapeHtml(vm.updateInfo.latestVersion)}">立即更新</button>
+       </div>`
+    : '';
+
   return `
 <header class="kc-header">
   <div class="kc-row kc-space-between">
     <span class="kc-brand">KIRO CONTEXT</span>
     <div class="kc-header-actions">
+      <button id="kc-check-update" class="kc-btn kc-btn-ghost" type="button" title="检查 GitHub 新版本">检查更新</button>
       <button id="kc-refresh" class="kc-btn kc-btn-ghost" type="button" title="刷新会话数据">刷新</button>
     </div>
   </div>
+  ${updateBannerHtml}
   <select id="kc-session-select" class="kc-select kc-select-full" aria-label="切换监控会话">${optionsHtml}</select>
   ${sessionMeta}
 </header>`;
@@ -167,6 +176,8 @@ const clickHandlers: Record<string, () => void> = {
   },
   'kc-mcp-configure': () => vscodeApi.postMessage({ type: 'configureMcp' }),
   'kc-mcp-steering': () => vscodeApi.postMessage({ type: 'openSteering' }),
+  'kc-check-update': () => vscodeApi.postMessage({ type: 'checkForUpdates' }),
+  'kc-install-update': () => vscodeApi.postMessage({ type: 'installUpdate' }),
 };
 
 const changeHandlers: Record<string, (control: HTMLInputElement) => void> = {

@@ -390,11 +390,43 @@ describe('Webview renderers', () => {
     expect(ttlHtml).toContain('调用次数');
     expect(ttlHtml).toContain('3 次');
     expect(ttlHtml).toContain('4.50 cr');
-    expect(ttlHtml).toContain('Sonnet 5.5');
+    expect(ttlHtml).toContain('Sonnet 5.6 / Sonnet 5.5 / Opus 5.5');
 
     const kaHtml = renderKeepaliveBar(uncalibratedVm);
     expect(kaHtml).not.toContain('单次保活');
     expect(kaHtml).not.toContain('失效重填');
+  });
+
+  it('renders 1:10.5 savings ratio and dynamic keepalive break-even hint for claude-sonnet-5.6', () => {
+    const baseVm = makeVm('warm');
+    const sonnet56Vm: SidebarViewModel = {
+      ...baseVm,
+      activeSession: {
+        ...baseVm.activeSession!,
+        modelDisplay: 'Claude Sonnet 5.6',
+      },
+      contextPct: 30,
+      kpi: {
+        ...baseVm.kpi!,
+        isEstimated: false,
+        pricingBasis: {
+          modelId: 'claude-sonnet-5.6',
+          wWarm: 0.0142,
+          wCold: 0.1489,
+          warmToColdRatioPercent: 9.5,
+          singleHitSavingsPercent: 90.5,
+          coldToWarmMultiplier: 10.49,
+        },
+      },
+    };
+
+    const ttlHtml = renderTtlCard(sonnet56Vm, 200);
+    expect(ttlHtml).toContain('相对无缓存估算 · 缓存命中与无缓存扣减比例 1:10.5');
+
+    const kaHtml = renderKeepaliveBar(sonnet56Vm);
+    expect(kaHtml).toContain('单次保活 ~0.43 cr · 失效重填 ~4.47 cr');
+    expect(kaHtml).toContain('净多花 ~4.04 cr');
+    expect(kaHtml).toContain('连续保活超过 9 次接近回本点');
   });
 
   it('renders empty bar and 0 tok for empty new session composition', () => {

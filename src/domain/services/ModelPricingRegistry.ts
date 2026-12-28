@@ -30,6 +30,16 @@ const EXACT_PROFILES: Record<string, ModelPricingProfile> = {
     contextWindowTokens: 1_000_000,
     calibrated: true,
   },
+  'claude-sonnet-5.6': {
+    modelId: 'claude-sonnet-5.6',
+    wWarm: 0.0142,
+    wCold: 0.1489,
+    wOut: 0.083,
+    wDeltaPct: 0.2837,
+    defaultTtlSec: 300,
+    contextWindowTokens: 1_000_000,
+    calibrated: true,
+  },
 };
 
 const GENERIC_FALLBACK: ModelPricingProfile = {

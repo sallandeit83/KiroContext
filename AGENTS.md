@@ -30,7 +30,7 @@
 ### 硬性边界
 - `src/domain/` **严禁**引入 `vscode`、`node:fs`、`node:child_process` 或任何 I/O 依赖，必须可在纯内存单测中毫秒级运行。
 - `src/webview/` **严禁**直接访问 Node 或 VS Code API，通信一律通过 `WebviewProtocol.ts` 定义的判别联合类型消息。
-- **严禁**修改本机 `agy-dart` 插件目录（默认 `C:\Users\admin\.gemini\config\plugins\agy-dart`）下的任何源码文件。
+- **严禁**修改本机 `agy-dart` 插件目录（默认 `~/.gemini/config/plugins/agy-dart`）下的任何源码文件。
 
 ---
 
